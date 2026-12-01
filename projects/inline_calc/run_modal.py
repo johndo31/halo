@@ -63,7 +63,8 @@ EVALS = f"{ROOT}/evals"
 CONFIGS = f"{ROOT}/configs"
 MARKERS = f"{ROOT}/markers"
 HF_SECRET_NAME = "huggingface-secret"  # Modal secret holding HF_TOKEN; never hardcode a token here
-GPU = "B200"  # one GPU type for every GPU stage
+GPU = os.environ.get("INLINE_CALC_GPU", "B200")  # one GPU type for every GPU stage; override for a speed comparison
+GPU_TAG = "" if GPU == "B200" else re.sub(r"[^a-z0-9]+", "", GPU.lower()) + "_"  # keeps non-default runs in separate files
 
 # Per-step wall-clock bounds in minutes; a step that hits one resumes on the next run. Estimates, not measured.
 TIMEOUT_MIN: Dict[str, int] = {
@@ -102,6 +103,7 @@ image = (
             "TMPDIR": f"{VOL}/tmp",
             "HALO_DATA_ROOT": VOL,
             "HALO_IN_CONTAINER": "1",
+            "INLINE_CALC_GPU": GPU,  # the remote orchestrator must plan with the same GPU type
         }
     )
     .add_local_dir(
@@ -416,7 +418,7 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         n = int(p["smoke_per_tier"])
         if n < 1:
             raise SystemExit("--smoke-per-tier must be >= 1")
-        return [_eval_step("base", ["off", "on"], [0], n, 4096, prefix=f"smoke_n{n}_", kind="smoke")]
+        return [_eval_step("base", ["off", "on"], [0], n, 4096, prefix=f"smoke_n{n}_{GPU_TAG}", kind="smoke")]
     if stage == "data":
         return data
     if stage == "sft":
