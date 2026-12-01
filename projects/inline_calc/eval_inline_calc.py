@@ -1,9 +1,10 @@
 """One-command evaluator and rollout generator for the inline calculator graft.
 
 The "graft" is not a set of weights: it is `calc_coprocessor.py`, a safe Python AST calculator. While
-the model is thinking (before it writes `</think>`), every time its text ends in `=` after an
-expression the calculator can evaluate, the exact result is injected as the next tokens
-(`<expr> = <result>`), and the model continues from there.
+the model is thinking, and also in its visible text after `</think>` (but never inside `<answer>...</answer>`,
+code fences or an open JSON object; see `graft_common.calc_zone_allows`), every time its text ends in `=`
+after an expression the calculator can evaluate, the result (rounded to 7 significant digits unless short
+and exact) is injected as the next tokens (`<expr> = <result>`), and the model continues from there.
 
 Evaluation (the `finetune.eval_command`):
 
@@ -30,7 +31,6 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import statistics
 import time
 from collections import deque
 from pathlib import Path
@@ -39,9 +39,9 @@ from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
 import torch
 import torch.nn.functional as F
 
-from geo_bench import TIERS, extract_answer_block, verify_prediction
 from calc_coprocessor import extract_and_eval_expr
-from calc_reward import completion_message, count_completion_rechecks, score_completion
+from calc_reward import completion_message, score_completion
+from eval_loop import EVAL_PROTOCOL, records_digest, run_eval, run_rollouts
 from graft_common import (
     BASE_MODEL,
     DEFAULT_PER_TIER,
@@ -51,6 +51,7 @@ from graft_common import (
     DEFAULT_TOP_P,
     build_completion_loss_mask,
     build_eval_records,
+    calc_zone_allows,
     clamp_token_spans,
 )
 
@@ -246,7 +247,8 @@ def fit_gate_probe(model: Any, tokenizer: Any, device: torch.device) -> Tuple[Ga
 
 
 class CoprocessorLogitsProcessor:
-    """Forces the coprocessor's result tokens after an `=` inside the thinking.
+    """Forces the coprocessor's result tokens after an `=` where `graft_common.calc_zone_allows` permits it
+    (the thinking and the visible text after `</think>`, never inside `<answer>`, code fences or open JSON).
 
     `model.generate` calls this after each forward pass with the ids so far; the last id is the token just
     sampled. When that token ends the text in `=` and the calculator evaluates the expression before it,
@@ -266,7 +268,12 @@ class CoprocessorLogitsProcessor:
         think_close_id: Optional[int],
         gate: Optional[GateProbe] = None,
         hidden: Optional[Dict[str, torch.Tensor]] = None,
+        max_new_tokens: int = 0,
+        heartbeat_sec: float = 60.0,
     ) -> None:
+        self.max_new_tokens = max_new_tokens
+        self.heartbeat_sec = heartbeat_sec
+        self._t0 = self._last_beat = time.monotonic()
         self.tok = tokenizer
         self.prompt_len = prompt_len
         self.calc = calc
@@ -277,7 +284,6 @@ class CoprocessorLogitsProcessor:
         self.hidden = hidden
         self.queue: List[Deque[int]] = [deque() for _ in range(batch_size)]
         self.done = [False] * batch_size
-        self.closed = [False] * batch_size
         self.fires = [0] * batch_size
         self.gate_rejects = [0] * batch_size
         self.spans: List[List[List[int]]] = [[] for _ in range(batch_size)]
@@ -285,6 +291,12 @@ class CoprocessorLogitsProcessor:
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         gen_len = input_ids.shape[1] - self.prompt_len
+        now = time.monotonic()
+        if now - self._last_beat >= self.heartbeat_sec:
+            # Liveness for the launcher's stall watchdog: one line per minute while a batch decodes.
+            self._last_beat = now
+            print(f"[gen] step {gen_len}/{self.max_new_tokens} batch {input_ids.shape[0]} "
+                  f"calc_fires {sum(self.fires)} {now - self._t0:.0f}s", flush=True)
         if gen_len <= 0 or self.calc == "off":
             return scores
         for b in range(input_ids.shape[0]):
@@ -294,16 +306,13 @@ class CoprocessorLogitsProcessor:
             if last in self.eos_ids:
                 self.done[b] = True
                 continue
-            if last == self.think_close_id:
-                self.closed[b] = True
             if self.queue[b]:
                 self._force(scores, b, self.queue[b].popleft())
                 continue
-            if self.closed[b] or last not in self.eq_ids:
+            if last not in self.eq_ids:
                 continue
             text = self.tok.decode(input_ids[b, self.prompt_len :].tolist(), skip_special_tokens=False)
-            if THINK_CLOSE in text:
-                self.closed[b] = True
+            if not calc_zone_allows(text):
                 continue
             stripped = text.rstrip(" ")
             if not stripped.endswith("="):
@@ -369,7 +378,8 @@ def generate_batch(
         handle = find_final_norm(model).register_forward_hook(_hook)
 
     proc = CoprocessorLogitsProcessor(
-        tokenizer, len(prompts), prompt_len, calc, eq_ids, eos_ids, think_close_id, gate=gate, hidden=hidden
+        tokenizer, len(prompts), prompt_len, calc, eq_ids, eos_ids, think_close_id, gate=gate, hidden=hidden,
+        max_new_tokens=max_new_tokens,
     )
     try:
         out = model.generate(
@@ -429,76 +439,29 @@ def generate_batch(
 
 
 # =============================================================================
-# Scoring
-# =============================================================================
-
-
-def _mean(xs: Sequence[float]) -> float:
-    return round(statistics.mean(xs), 4) if xs else 0.0
-
-
-def summarize(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    n = max(1, len(rows))
-    n_correct = sum(r["passed"] for r in rows)
-    gen_sum = sum(r["gen_tokens"] for r in rows)
-    sampled_sum = sum(r["sampled_tokens"] for r in rows)
-    return {
-        "n": len(rows),
-        "accuracy": round(n_correct / n, 4),
-        "answer_format_ok_rate": round(sum(r["answer_ok"] for r in rows) / n, 4),
-        "finished_rate": round(sum(r["finished"] for r in rows) / n, 4),
-        "hit_limit_rate": round(sum(not r["finished"] for r in rows) / n, 4),
-        "mean_think_tokens": _mean([r["think_tokens"] for r in rows]),
-        "median_think_tokens": statistics.median([r["think_tokens"] for r in rows]) if rows else 0,
-        "mean_gen_tokens": _mean([r["gen_tokens"] for r in rows]),
-        "mean_sampled_tokens": _mean([r["sampled_tokens"] for r in rows]),
-        # All generated tokens (thinking + answer, injected included) per correct answer; lower is better.
-        "tokens_per_correct": round(gen_sum / n_correct, 2) if n_correct else None,
-        # The same without the coprocessor's injected tokens (what the model actually had to sample).
-        "sampled_tokens_per_correct": round(sampled_sum / n_correct, 2) if n_correct else None,
-        "recheck_rate": round(sum(r["recheck_count"] > 0 for r in rows) / n, 4),
-        "mean_recheck_count": _mean([r["recheck_count"] for r in rows]),
-        "calc_fires": sum(r["calc_fires"] for r in rows),
-        "calc_fires_per_problem": _mean([r["calc_fires"] for r in rows]),
-        "problems_with_calc_fire_rate": round(sum(r["calc_fires"] > 0 for r in rows) / n, 4),
-        "mean_verifier_reward": _mean([r["reward"] for r in rows]),
-    }
-
-
-def aggregate_seeds(per_seed: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    agg: Dict[str, Any] = {}
-    for key, val in per_seed[0].items():
-        if key == "seed" or isinstance(val, bool) or not isinstance(val, (int, float)):
-            continue
-        vals = [s[key] for s in per_seed if isinstance(s.get(key), (int, float))]
-        if len(vals) == len(per_seed):
-            agg[key] = {
-                "mean": round(statistics.mean(vals), 4),
-                "std": round(statistics.stdev(vals), 4) if len(vals) > 1 else 0.0,
-            }
-    return agg
-
-
-def score_row(rec: Dict[str, Any], g: Dict[str, Any]) -> Dict[str, Any]:
-    vres = verify_prediction(g["text"], rec["verifier_meta"])
-    keep = ("finished", "gen_tokens", "injected_tokens", "sampled_tokens", "think_tokens", "calc_fires")
-    return {
-        "id": rec["id"],
-        "tier": rec["tier"],
-        "subtype": rec.get("subtype", ""),
-        "passed": bool(vres.passed),
-        "reward": round(vres.reward, 6),
-        "reason": vres.reason,
-        "answer_ok": extract_answer_block(g["text"]) is not None,
-        "recheck_count": count_completion_rechecks(g["text"]),
-        **{k: g[k] for k in keep},
-        "prediction": g["text"],
-    }
-
-
-# =============================================================================
 # Main
 # =============================================================================
+
+
+def run_config(args: argparse.Namespace, records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Everything that decides what a saved row means (not seeds, batch size or output paths)."""
+    return {
+        "protocol": EVAL_PROTOCOL,
+        "mode": "rollouts" if args.dump_offline_grpo is not None else "eval",
+        "model": args.model,
+        "tokenizer": args.tokenizer,
+        "calc": args.calc,
+        "gate_probe": str(args.gate_probe) if args.gate_probe else None,
+        "split": args.split,
+        "per_tier": args.per_tier,
+        "limit": args.limit,
+        "problems": records_digest(records),
+        "max_new_tokens": args.max_new_tokens,
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "top_k": args.top_k,
+        **({"num_generations": args.num_generations, "seed": args.seeds[0]} if args.dump_offline_grpo else {}),
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -509,7 +472,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--calc",
         choices=("off", "on", "gate"),
         default="on",
-        help="off: no injection; on: deterministic trigger inside thinking; gate: on + learned probe (experimental).",
+        help="off: no injection; on: deterministic trigger (thinking and visible text, never inside <answer>, "
+        "code fences or open JSON); gate: on + learned probe (experimental).",
     )
     ap.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS), help="Seeds to run (default 0 1 2).")
     ap.add_argument("--seed", type=int, default=None, help="Run a single seed (overrides --seeds).")
@@ -524,12 +488,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--gate-probe", type=Path, default=None, help="Saved probe (.pt) for --calc gate; fit if absent.")
     ap.add_argument("--save-gate-probe", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)
-    ap.add_argument("--out-preds", type=Path, default=None)
+    ap.add_argument(
+        "--out-preds",
+        type=Path,
+        default=None,
+        help="Per-problem JSONL, appended and fsynced as each batch finishes; a rerun with the same config resumes.",
+    )
+    ap.add_argument(
+        "--restart",
+        action="store_true",
+        help="Archive existing results (renamed *.stale-<time>) instead of resuming or refusing on a config change.",
+    )
     ap.add_argument(
         "--dump-offline-grpo",
         type=Path,
         default=None,
-        help="Write Halo offline GRPO rows (first seed only) instead of evaluating.",
+        help="Write Halo offline GRPO rows (first seed only) instead of evaluating; resumable like --out-preds.",
     )
     ap.add_argument("--num-generations", type=int, default=8)
     args = ap.parse_args(argv)
@@ -540,6 +514,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     t_start = time.perf_counter()
     records = build_eval_records(split=args.split, per_tier=args.per_tier, limit=args.limit)
+    config = run_config(args, records)
+    print(json.dumps({"config": config}), flush=True)
     model, tokenizer, device = load_model_and_tokenizer(args.model, args.tokenizer)
     eq_ids = build_eq_token_set(tokenizer)
     eos_ids = eos_token_ids(tokenizer, model)
@@ -563,148 +539,98 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
         print(json.dumps({"gate_probe": gate_metrics}, indent=2), flush=True)
 
-    gen_kwargs: Dict[str, Any] = dict(
-        calc=args.calc,
-        eq_ids=eq_ids,
-        eos_ids=eos_ids,
-        gate=gate,
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        top_p=args.top_p,
-        top_k=args.top_k,
-        device=device,
-    )
+    def generate(prompts: Sequence[str], batch_seed: int) -> List[Dict[str, Any]]:
+        set_seed(batch_seed)
+        return generate_batch(
+            model,
+            tokenizer,
+            prompts,
+            calc=args.calc,
+            eq_ids=eq_ids,
+            eos_ids=eos_ids,
+            gate=gate,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            device=device,
+        )
 
     if args.dump_offline_grpo is not None:
-        return dump_offline_grpo(model, tokenizer, records, args, gen_kwargs, t_start)
+        return dump_offline_grpo(tokenizer, records, args, config, generate, t_start)
 
-    per_seed: List[Dict[str, Any]] = []
-    all_rows: List[Dict[str, Any]] = []
-    for seed in args.seeds:
-        set_seed(seed)
-        rows: List[Dict[str, Any]] = []
-        for start in range(0, len(records), args.batch_size):
-            chunk = records[start : start + args.batch_size]
-            gens = generate_batch(model, tokenizer, [r["prompt"] for r in chunk], **gen_kwargs)
-            rows.extend(score_row(rec, g) for rec, g in zip(chunk, gens))
-        summary = summarize(rows)
-        summary["seed"] = seed
-        summary["by_tier"] = {t: summarize([r for r in rows if r["tier"] == t]) for t in TIERS if any(r["tier"] == t for r in rows)}
-        per_seed.append(summary)
-        for r in rows:
-            r["seed"] = seed
-        all_rows.extend(rows)
-        brief = {k: summary[k] for k in ("accuracy", "hit_limit_rate", "mean_think_tokens", "tokens_per_correct")}
-        print(json.dumps({"seed": seed, **brief, "elapsed_sec": round(time.perf_counter() - t_start, 1)}), flush=True)
-
-    across = aggregate_seeds(per_seed)
-    result = {
-        "model": args.model,
-        "calc": args.calc,
-        "split": args.split,
-        "n_problems": len(records),
-        "seeds": args.seeds,
-        "sampling": {
-            "temperature": args.temperature,
-            "top_p": args.top_p,
-            "top_k": args.top_k,
-            "max_new_tokens": args.max_new_tokens,
-        },
-        "accuracy": across["accuracy"],
-        "tokens_per_correct": across.get("tokens_per_correct"),
-        "across_seeds": across,
-        "per_seed": per_seed,
-        "gate_probe": gate_metrics or None,
-        "elapsed_sec": round(time.perf_counter() - t_start, 1),
-    }
-    if args.out_preds is not None:
-        args.out_preds.parent.mkdir(parents=True, exist_ok=True)
-        with args.out_preds.open("w", encoding="utf-8") as f:
-            for row in all_rows:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result, indent=2))
+    result = run_eval(
+        records,
+        args.seeds,
+        args.batch_size,
+        generate,
+        config,
+        out_preds=args.out_preds,
+        out_json=args.out_json,
+        restart=args.restart,
+        extra_result={"gate_probe": gate_metrics or None},
+    )
+    result["elapsed_sec_this_run"] = round(time.perf_counter() - t_start, 1)
+    print(json.dumps({k: v for k, v in result.items() if k != "per_seed"}, indent=2), flush=True)
     return 0
 
 
-def dump_offline_grpo(model: Any, tokenizer: Any, records, args, gen_kwargs, t_start: float) -> int:
+def dump_offline_grpo(tokenizer: Any, records, args, config, generate, t_start: float) -> int:
     """Sample `--num-generations` rollouts per prompt (calculator as configured), score them with calc_reward,
-    and write Halo offline GRPO rows with a per-token `completion_loss_mask` (0 on calculator-injected
-    tokens, 1 on model-sampled tokens).
+    and append Halo offline GRPO rows with a per-token `completion_loss_mask` (0 on calculator-injected
+    tokens, 1 on model-sampled tokens), resumably (see eval_loop.run_rollouts).
 
     Injected token spans and text also go to a sidecar file (`<out>.injected.jsonl`) and their share of all
     completion tokens is reported. Completions that hit the token limit inside the thinking are dropped:
     rendering them as a chat turn would invent a `</think>` the model never wrote.
     """
-    set_seed(args.seeds[0])
-    out_path: Path = args.dump_offline_grpo
-    side_path = out_path.with_suffix(".injected.jsonl")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    n_groups = n_written = n_degenerate = n_dropped = 0
-    n_comp = n_pass = 0
-    tok_total = tok_injected = 0
-    per_prompt = max(1, args.batch_size // args.num_generations)
-    with out_path.open("w", encoding="utf-8") as fout, side_path.open("w", encoding="utf-8") as fside:
-        for start in range(0, len(records), per_prompt):
-            chunk = records[start : start + per_prompt]
-            prompts = [r["prompt"] for r in chunk for _ in range(args.num_generations)]
-            gens = generate_batch(model, tokenizer, prompts, **gen_kwargs)
-            for j, rec in enumerate(chunk):
-                prompt_msgs = [{"role": "user", "content": rec["prompt"]}]
-                group = gens[j * args.num_generations : (j + 1) * args.num_generations]
-                completions: List[List[Dict[str, str]]] = []
-                rewards: List[float] = []
-                loss_masks: List[List[int]] = []
-                side: List[Dict[str, Any]] = []
-                for g in group:
-                    msg = completion_message(g["text"]) if g["finished"] else None
-                    if msg is None:
-                        n_dropped += 1
-                        continue
-                    bd = score_completion(g["text"], rec["verifier_meta"])
-                    loss_mask = build_completion_loss_mask(
-                        tokenizer, prompt_msgs, msg, g["text"], g["injected_char_spans"]
-                    )
-                    completions.append([msg])
-                    rewards.append(bd.total)
-                    loss_masks.append(loss_mask)
-                    side.append({k: g[k] for k in ("gen_tokens", "injected_tokens", "injected_token_spans", "injected_text")})
-                    n_comp += 1
-                    n_pass += int(bd.passed)
-                    tok_total += g["gen_tokens"]
-                    tok_injected += g["injected_tokens"]
-                n_groups += 1
-                if len(completions) < 2:
-                    continue
-                if len(set(rewards)) == 1:
-                    n_degenerate += 1
-                row = {
-                    "prompt": prompt_msgs,
-                    "completions": completions,
-                    "rewards": rewards,
-                    "completion_loss_mask": loss_masks,
-                }
-                fout.write(json.dumps(row, ensure_ascii=False) + "\n")
-                fside.write(json.dumps({"id": rec["id"], "completions": side}, ensure_ascii=False) + "\n")
-                n_written += 1
-    summary = {
-        "mode": "dump_offline_grpo",
-        "model": args.model,
-        "calc": args.calc,
-        "groups": n_groups,
-        "rows_written": n_written,
-        "degenerate_groups": n_degenerate,
-        "completions": n_comp,
-        "dropped_unfinished": n_dropped,
-        "pass_rate": round(n_pass / max(1, n_comp), 4),
-        "injected_token_fraction": round(tok_injected / max(1, tok_total), 5),
-        "elapsed_sec": round(time.perf_counter() - t_start, 1),
-        "out_path": str(out_path),
-        "injected_spans_path": str(side_path),
-    }
-    print(json.dumps(summary, indent=2))
+
+    def group_fn(rec, group):
+        prompt_msgs = [{"role": "user", "content": rec["prompt"]}]
+        completions: List[List[Dict[str, str]]] = []
+        rewards: List[float] = []
+        loss_masks: List[List[int]] = []
+        side: List[Dict[str, Any]] = []
+        stats = {"completions": 0, "passed": 0, "gen_tokens": 0, "injected_tokens": 0,
+                 "dropped_unfinished": 0, "degenerate": 0}
+        for g in group:
+            msg = completion_message(g["text"]) if g["finished"] else None
+            if msg is None:
+                stats["dropped_unfinished"] += 1
+                continue
+            bd = score_completion(g["text"], rec["verifier_meta"])
+            loss_mask = build_completion_loss_mask(tokenizer, prompt_msgs, msg, g["text"], g["injected_char_spans"])
+            completions.append([msg])
+            rewards.append(bd.total)
+            loss_masks.append(loss_mask)
+            side.append({k: g[k] for k in ("gen_tokens", "injected_tokens", "injected_token_spans", "injected_text")})
+            stats["completions"] += 1
+            stats["passed"] += int(bd.passed)
+            stats["gen_tokens"] += g["gen_tokens"]
+            stats["injected_tokens"] += g["injected_tokens"]
+        if len(completions) < 2:
+            return None, {}, stats
+        stats["degenerate"] = int(len(set(rewards)) == 1)
+        row = {"prompt": prompt_msgs, "completions": completions, "rewards": rewards,
+               "completion_loss_mask": loss_masks}
+        return row, {"completions": side}, stats
+
+    summary = run_rollouts(
+        records,
+        args.num_generations,
+        max(1, args.batch_size // args.num_generations),
+        args.seeds[0],
+        generate,
+        group_fn,
+        config,
+        out_path=args.dump_offline_grpo,
+        restart=args.restart,
+    )
+    summary["model"] = args.model
+    summary["elapsed_sec_this_run"] = round(time.perf_counter() - t_start, 1)
+    print(json.dumps(summary, indent=2), flush=True)
+    if not summary["complete"]:
+        raise SystemExit("rollout generation incomplete")
     return 0
 
 

@@ -12,6 +12,9 @@ Supported syntax:
       `sqrt`, `abs`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`,
       `deg`, `rad`, `sind`, `cosd`, `tand`, `asind`, `acosd`, `atand`, `atan2d`,
       `min`, `max`
+  - Degree sign: `X°` (also `º`, `^\\circ`) after a number or `(...)` means `X*pi/180`;
+    `sin(X°)`/`cos(X°)`/`tan(X°)` evaluate exactly like `sind(X)`/`cosd(X)`/`tand(X)`.
+    Inverse trig is unchanged (`asin`/`acos`/`atan`/`atan2` return radians, `asind`... degrees).
   - 3D AABB / geometry helper functions:
       - `aabb_gap(a_min, a_max, b_min, b_max)` -> signed 1D separation distance
         (>0 clearance, 0 flush contact, <0 overlap/clash)
@@ -49,7 +52,19 @@ MAX_AST_NODES = 128
 MAX_AST_DEPTH = 32
 MAX_EXPONENT_ABS = 1000
 MAX_TERMINATING_DEC_PLACES = 16
-NON_TERMINATING_DEC_PLACES = 6
+
+# Result formatting (what is injected after `=`). Long results made the model re-derive them by hand, so:
+#  - integers are always exact;
+#  - an exact terminating decimal is shown exactly if it has at most EXACT_MAX_SIG_DIGITS significant digits
+#    (sums and differences of the benchmark's 2-decimal inputs, `5453.8225`);
+#  - everything else is rounded to RESULT_SIG_DIGITS significant digits, but never fewer than
+#    RESULT_MIN_DECIMALS decimal places (keeps absolute error <= 5e-4 mm, far inside the verifier's 0.01 mm /
+#    0.05 deg tolerances) and never more than RESULT_MAX_DECIMALS (smaller magnitudes print as 0);
+#  - always fixed-point notation, trailing zeros stripped.
+RESULT_SIG_DIGITS = 7
+RESULT_MIN_DECIMALS = 3
+RESULT_MAX_DECIMALS = 12
+EXACT_MAX_SIG_DIGITS = 10
 
 # Characters immediately before '=' that indicate comparison or compound assignment
 _FORBIDDEN_BEFORE_EQ = frozenset("!<>=+-*/:%&|^~")
@@ -96,6 +111,7 @@ _TOKEN_RE = re.compile(
     r"|(?P<LPAREN>\()"
     r"|(?P<RPAREN>\))"
     r"|(?P<COMMA>,)"
+    r"|(?P<DEG>°)"
     r"|(?P<NUM>\d+(?:\.\d+)?)"
     r"|(?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)"
     r"|(?P<OTHER>.)"
@@ -109,6 +125,12 @@ _LATEX_PI_RE = re.compile(r"\\pi(?![A-Za-z])")
 _LATEX_SQRT_RE = re.compile(r"\\sqrt\s*\{([^{}]+)\}")
 _UNICODE_SQRT_NUM_RE = re.compile(r"√\s*(\d+(?:\.\d+)?)")
 _UNICODE_SQRT_PAREN_RE = re.compile(r"√\s*\(")
+_LATEX_CIRC_RE = re.compile(r"\^\s*(?:\{\s*\\circ\s*\}|\\circ(?![A-Za-z]))")
+
+# Internal postfix-degree wrapper emitted by `_prepare_ast_source` for `X°` (never accepted from user text)
+_DEG_WRAP = "_deg_"
+# `sin(X°)` etc. are dispatched to the exact-snapping degree variants
+_DEG_TRIG = {"sin": "sind", "cos": "cosd", "tan": "tand"}
 
 _NumericVal = Union[Fraction, Decimal, float]
 
@@ -130,12 +152,14 @@ def _normalize_window(window: str) -> str:
         .replace("÷", "/")
         .replace("−", "-")
         .replace("π", "pi")
+        .replace("º", "°")
     )
     if "\\" in s:
         s = _LATEX_TIMES_RE.sub("*", s)
         s = _LATEX_CDOT_RE.sub("*", s)
         s = _LATEX_DIV_RE.sub("/", s)
         s = _LATEX_PI_RE.sub("pi", s)
+        s = _LATEX_CIRC_RE.sub("°", s)
         for _ in range(4):
             s_new = _LATEX_SQRT_RE.sub(r"sqrt(\1)", s)
             if s_new == s:
@@ -212,6 +236,9 @@ def extract_candidate_expr(prefix_text: str) -> Optional[str]:
     elif last_tok.kind == "IDENT" and last_tok.text in _ALLOWED_CONSTANTS:
         paren_depth = 0
         state = "BEFORE_ATOM"
+    elif last_tok.kind == "DEG":
+        paren_depth = 0
+        state = "BEFORE_DEG"
     else:
         return None
 
@@ -257,7 +284,7 @@ def extract_candidate_expr(prefix_text: str) -> Optional[str]:
                         start_idx = cur_idx
                         break
                     return None
-                if prev_tok.kind in ("NUM", "RPAREN"):
+                if prev_tok.kind in ("NUM", "RPAREN", "DEG"):
                     return None
 
             if prev_tok.kind == "OP":
@@ -293,7 +320,30 @@ def extract_candidate_expr(prefix_text: str) -> Optional[str]:
                 break
             return None
 
+        elif state == "BEFORE_DEG":
+            # Postfix degree sign: must be glued to a number (`36.41°`) or a closing paren (`(30+15)°`)
+            if not adj:
+                return None
+            if prev_tok.kind == "NUM":
+                cur_idx = prev_idx
+                start_idx = cur_idx
+                state = "BEFORE_ATOM"
+                continue
+            if prev_tok.kind == "RPAREN":
+                paren_depth += 1
+                cur_idx = prev_idx
+                start_idx = cur_idx
+                state = "BEFORE_OP"
+                continue
+            return None
+
         else:  # state == "BEFORE_OP"
+            if prev_tok.kind == "DEG":
+                cur_idx = prev_idx
+                start_idx = cur_idx
+                state = "BEFORE_DEG"
+                continue
+
             if prev_tok.kind == "NUM":
                 cur_idx = prev_idx
                 start_idx = cur_idx
@@ -381,21 +431,37 @@ def _prepare_ast_source(raw_expr: str) -> Optional[str]:
         return None
     parts: List[str] = []
     paren_depth = 0
+    open_stack: List[int] = []  # `parts` index of each unclosed "("
+    last_atom: Optional[int] = None  # `parts` index where the previous token's atom starts (for postfix `°`)
     for tok in tokens:
+        atom_start, last_atom = last_atom, None
         if tok.kind == "LPAREN":
             paren_depth += 1
             if paren_depth > MAX_AST_DEPTH:
                 return None
+            open_stack.append(len(parts))
             parts.append("(")
         elif tok.kind == "RPAREN":
             paren_depth -= 1
             if paren_depth < 0:
                 return None
+            last_atom = open_stack.pop()
             parts.append(")")
         elif tok.kind == "NUM":
             if not _check_input_digits(tok.text):
                 return None
+            last_atom = len(parts)
             parts.append(tok.text)
+        elif tok.kind == "DEG":
+            # `X°` -> `_deg_(X)`; only directly after a number or `)`; `°°`, bare `°`, `cos(30)°` rejected
+            if atom_start is None:
+                return None
+            if atom_start > 0 and parts[atom_start - 1] in _ALLOWED_FUNCS:
+                return None
+            parts.insert(atom_start, _DEG_WRAP + "(")
+            parts.append(")")
+        elif tok.kind == "IDENT" and tok.text == _DEG_WRAP:
+            return None
         elif tok.kind in ("WS", "DOUBLE_NL"):
             parts.append(" ")
         elif tok.kind == "OP" and tok.text == "^":
@@ -760,6 +826,24 @@ def _eval_ast_node(
         if not isinstance(node.func, ast.Name) or len(node.keywords) != 0:
             return None
         fname = node.func.id
+        if fname == _DEG_WRAP:  # postfix `X°` -> radians
+            if len(node.args) != 1:
+                return None
+            ev = _eval_ast_node(node.args[0], src, counter, depth + 1, env)
+            return None if ev is None else _eval_func("rad", [ev])
+        if (
+            fname in _DEG_TRIG
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Call)
+            and isinstance(node.args[0].func, ast.Name)
+            and node.args[0].func.id == _DEG_WRAP
+            and len(node.args[0].args) == 1
+            and not node.args[0].keywords
+        ):
+            # `sin(X°)` -> `sind(X)` (exact snapping at multiples of 90 degrees, identical to `sind`)
+            counter[0] += 1
+            ev = _eval_ast_node(node.args[0].args[0], src, counter, depth + 2, env)
+            return None if ev is None else _eval_func(_DEG_TRIG[fname], [ev])
         spec = _ALLOWED_FUNCS.get(fname)
         if spec is None:
             return None
@@ -781,7 +865,10 @@ def _eval_ast_node(
 def _has_computation(tree: ast.AST) -> bool:
     """Require at least one binary operator or whitelisted function call."""
     for node in ast.walk(tree):
-        if isinstance(node, (ast.BinOp, ast.Call)):
+        if isinstance(node, ast.BinOp):
+            return True
+        # A bare `30°` (internal `_deg_` wrapper) is a unit annotation, not a computation
+        if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id == _DEG_WRAP):
             return True
     return False
 
@@ -818,25 +905,40 @@ def _format_decimal_clean(d: Decimal, max_places: Optional[int] = None) -> Optio
     return s
 
 
+def _sig_digits(s: str) -> int:
+    """Significant digits of a plain fixed-point decimal string (`-0.00120` -> 2 after stripping)."""
+    digits = s.lstrip("-").replace(".", "").lstrip("0")
+    return len(digits.rstrip("0")) if "." in s else len(digits)
+
+
+def _format_rounded(d: Decimal) -> Optional[str]:
+    """`d` rounded to RESULT_SIG_DIGITS significant digits (within the decimal-place bounds), fixed-point."""
+    if not d.is_finite():
+        return None
+    if d == 0:
+        return "0"
+    places = RESULT_SIG_DIGITS - 1 - d.adjusted()
+    places = min(max(places, RESULT_MIN_DECIMALS), RESULT_MAX_DECIMALS)
+    return _format_decimal_clean(d, max_places=places)
+
+
 def _format_result(val: _NumericVal) -> Optional[str]:
     if isinstance(val, Fraction):
         if val.denominator == 1:
             s = str(val.numerator)
             return s if len(s.lstrip("-")) <= MAX_OUTPUT_DIGITS else None
-        is_term, places = _is_terminating_denom(val.denominator)
-        if is_term and places <= MAX_TERMINATING_DEC_PLACES:
-            int_digits = len(str(abs(val.numerator) // val.denominator))
-            with localcontext() as ctx:
-                ctx.prec = max(64, int_digits + places + 8)
-                d = Decimal(val.numerator) / Decimal(val.denominator)
-            return _format_decimal_clean(d, max_places=None)
         int_digits = len(str(abs(val.numerator) // val.denominator))
         if int_digits > MAX_OUTPUT_DIGITS:
             return None
+        is_term, places = _is_terminating_denom(val.denominator)
         with localcontext() as ctx:
-            ctx.prec = max(64, int_digits + NON_TERMINATING_DEC_PLACES + 12)
+            ctx.prec = max(64, int_digits + MAX_TERMINATING_DEC_PLACES + 12)
             d = Decimal(val.numerator) / Decimal(val.denominator)
-        return _format_decimal_clean(d, max_places=NON_TERMINATING_DEC_PLACES)
+        if is_term and places <= MAX_TERMINATING_DEC_PLACES:
+            exact = _format_decimal_clean(d, max_places=None)
+            if exact is not None and _sig_digits(exact) <= EXACT_MAX_SIG_DIGITS:
+                return exact
+        return _format_rounded(d)
 
     if isinstance(val, float):
         if not math.isfinite(val):
@@ -846,11 +948,9 @@ def _format_result(val: _NumericVal) -> Optional[str]:
         nearest = round(val)
         if abs(val - nearest) < 1e-11 and abs(nearest) < 10**15:
             return str(int(nearest))
-        # Format cleanly up to NON_TERMINATING_DEC_PLACES decimal places
-        d = Decimal(f"{val:.12g}") if abs(val) >= 1e12 else Decimal(f"{val:.{NON_TERMINATING_DEC_PLACES}f}")
-        return _format_decimal_clean(d, max_places=NON_TERMINATING_DEC_PLACES)
+        return _format_rounded(Decimal(repr(val)))
 
-    # Decimal
+    # Decimal (irrational sqrt path)
     if not val.is_finite():
         return None
     nearest_d = val.to_integral_value()
@@ -859,7 +959,7 @@ def _format_result(val: _NumericVal) -> Optional[str]:
         if s == "-0":
             s = "0"
         return s if len(s.lstrip("-")) <= MAX_OUTPUT_DIGITS else None
-    return _format_decimal_clean(val, max_places=NON_TERMINATING_DEC_PLACES)
+    return _format_rounded(val)
 
 
 def eval_expr_str(raw_expr: str) -> Optional[str]:

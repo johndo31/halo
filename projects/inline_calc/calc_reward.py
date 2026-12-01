@@ -5,8 +5,9 @@ Zero external dependencies (Python 3.12 stdlib only). Runs in <1 ms/rollout.
 Reward components:
   1. Verifiable geometry correctness & parametric slider invariance (`geo_bench` shaped
      reward in `[0.0, 1.0]`, exact `1.0` only on full pass across all slider configs).
-     Credit requires exactly one well-formed `<answer>...</answer>` after the thinking;
-     there is no fallback to numbers or JSON elsewhere in the text.
+     Credit requires exactly one well-formed `<answer>...</answer>` after the thinking (assembly
+     only: or, with no answer tag at all, one ```json fence that ends the response); there is no
+     fallback to numbers or JSON elsewhere in the text.
   2. Concise thinking bonus (`+0.0 .. +0.10`, full up to 900 thinking chars, linear to 0 at
      8000 chars), awarded ONLY when the answer passes AND
      the completion has exactly one non-empty `<think>...</think>` block with no extra
@@ -31,7 +32,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from geo_bench import _ANSWER_TAG_RE, extract_answer_block, final_answer_region, verify_prediction
+from geo_bench import _ANSWER_TAG_RE, extract_answer_block, extract_graded_answer, final_answer_region, verify_prediction
 from calc_coprocessor import extract_and_eval_expr
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -221,8 +222,9 @@ def score_completion(
     eq_count = count_coprocessor_eqs(think)
 
     # Credit needs a well-formed answer: `verify_prediction` only reads the single `<answer>` block after
-    # the thinking (no fallbacks), so a missing or malformed answer scores 0 here.
-    answer_ok = extract_answer_block(text) is not None
+    # the thinking (assembly only: or a single trailing ```json fence when no answer tag is present), so a
+    # missing or malformed answer scores 0 here. The concise bonus still requires the `<answer>` format.
+    answer_ok = extract_graded_answer(text, str(verifier_meta.get("tier", ""))) is not None
     single_think = is_single_nonempty_think(text)
     clean_answer_region = has_clean_answer_region(text)
 

@@ -235,7 +235,7 @@ class TestGeoBench(unittest.TestCase):
             ("rot_extent(80, 40, 0)", 80.0, 1e-9),
             ("rot_extent(80, 40, 90)", 40.0, 1e-9),
             ("rot_extent(80, 40, 30)", 80.0 * math.cos(math.radians(30)) + 40.0 * math.sin(math.radians(30)), 1e-5),
-            ("rot_extent(100, 50, 45) + 4", 150.0 * math.sqrt(2) / 2 + 4.0, 1e-5),
+            ("rot_extent(100, 50, 45) + 4", 150.0 * math.sqrt(2) / 2 + 4.0, 1e-4),  # 7 significant digits
         ]
 
         # Programmatically generate 120 additional parametric geometry arithmetic/trig/AABB tests

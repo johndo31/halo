@@ -13,7 +13,10 @@ Tiers:
     and the gold answer is the split signature, so no gold appears in two splits.
 
 Answers are graded only from the single `<answer>...</answer>` block after the thinking;
-there is no fallback to numbers or JSON elsewhere in the text.
+there is no fallback to numbers or JSON elsewhere in the text. One exception, for the assembly tier
+only: if no answer tag appears after the thinking, a single ```json fenced block that is the last thing
+in the response is graded instead (the base model's habitual format); any other fence, text after it,
+or a second fence fails.
 """
 
 from __future__ import annotations
@@ -61,6 +64,15 @@ _ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNO
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+# The one answer format the assembly prompt asks for (the verifier also tolerates a single trailing ```json
+# fence when no answer tag is present; see `extract_graded_answer`).
+ASSEMBLY_FORMAT_INSTRUCTION = (
+    "Required output format: after your reasoning, give the final JSON object (each part name mapped to its six "
+    "expression strings) exactly once, directly between answer tags, like <answer>{\"part\": {\"x_min\": \"0\", "
+    "...}}</answer>. Do not use a code fence. Only the JSON inside <answer>...</answer> is graded."
+)
+_JSON_FENCE_LAST_RE = re.compile(r"```json[ \t]*\n(.*?)\n?[ \t]*```\s*\Z", re.DOTALL | re.IGNORECASE)
 
 
 @dataclass
@@ -568,7 +580,7 @@ def _gen_column_bridge(rng: random.Random) -> Tuple[str, Dict[str, Dict[str, str
         f"{ax_v} in [{e}, {V} - {e}].\n"
         f"Your parametric expressions will be verified across 3 distinct slider settings for 0 clashes, "
         f"0 floating parts, exact clearances and dimensions, and containment. "
-        f"Output a JSON object mapping each part name to its six expressions inside <answer>...</answer>."
+        + ASSEMBLY_FORMAT_INSTRUCTION
     )
     meta = {
         "tier": "assembly",
@@ -692,7 +704,7 @@ def _gen_enclosure_rails(rng: random.Random) -> Tuple[str, Dict[str, Dict[str, s
         f"exact vertical headroom `comp_h` above `pcb`.\n"
         f"Your parametric expressions will be verified across 3 distinct slider settings for 0 clashes, "
         f"0 floating parts, exact clearances and dimensions, and containment. "
-        f"Output a JSON object mapping each part name to its six expressions inside <answer>...</answer>."
+        + ASSEMBLY_FORMAT_INSTRUCTION
     )
     meta = {
         "tier": "assembly",
@@ -822,7 +834,7 @@ def _gen_shaft_mount(rng: random.Random) -> Tuple[str, Dict[str, Dict[str, str]]
         f"`base_plate` up to the bottom of its shaft, which rests flush on it.\n"
         f"Your parametric expressions will be verified across 3 distinct slider settings for 0 clashes, "
         f"0 floating parts, exact clearances and dimensions, and containment. "
-        f"Output a JSON object mapping each part name to its six expressions inside <answer>...</answer>."
+        + ASSEMBLY_FORMAT_INSTRUCTION
     )
     meta = {
         "tier": "assembly",
@@ -996,6 +1008,30 @@ def extract_answer_block(text: str) -> Optional[str]:
     return matches[0]
 
 
+def extract_trailing_json_fence(text: str) -> Optional[str]:
+    """Inner text of the single ```json fence that ends the answer region, only when no answer tag is present.
+
+    Strict: the region after the thinking must contain no `<answer>` tag, exactly one code fence (exactly
+    two ``` markers), labelled `json`, with nothing but whitespace after its closing marker.
+    """
+    region = final_answer_region(text)
+    if region is None or _ANSWER_OPEN_RE.search(region) or "</answer>" in region.lower():
+        return None
+    if region.count("```") != 2:
+        return None
+    m = _JSON_FENCE_LAST_RE.search(region)
+    return m.group(1) if m else None
+
+
+def extract_graded_answer(text: str, tier: str) -> Optional[str]:
+    """The text the verifier grades: the single `<answer>` block, or (assembly only, no answer tag at all) the
+    single trailing ```json fence. None if neither is well formed."""
+    inner = extract_answer_block(text)
+    if inner is not None or tier != "assembly":
+        return inner
+    return extract_trailing_json_fence(text)
+
+
 def _extract_numeric_prediction(text: str) -> Optional[float]:
     """The one number inside the answer block (optionally wrapped in `\\boxed{}` and followed by a unit)."""
     inner = extract_answer_block(text)
@@ -1022,8 +1058,9 @@ def _extract_numeric_prediction(text: str) -> Optional[float]:
 
 
 def _extract_json_prediction(text: str) -> Optional[Dict[str, Any]]:
-    """The JSON object inside the answer block (a ```json fence inside the block is accepted)."""
-    inner = extract_answer_block(text)
+    """The JSON object inside the answer block (a ```json fence inside the block is accepted), or, only when no
+    answer tag is present, inside a single trailing ```json fence (see `extract_graded_answer`)."""
+    inner = extract_graded_answer(text, "assembly")
     if inner is None:
         return None
     inner = inner.strip()

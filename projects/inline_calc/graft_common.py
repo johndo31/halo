@@ -12,6 +12,7 @@ Python 3.12 stdlib only.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from geo_bench import TIERS, generate_tier
@@ -41,6 +42,43 @@ TEMPLATE_FRAGMENTS = (
     "{%- if enable_thinking is false -%}",
     "{{- '<think></think>' -}}",
 )
+
+
+_ANSWER_OPEN = "<answer>"
+_ANSWER_CLOSE = "</answer>"
+
+
+def calc_zone_allows(text: str) -> bool:
+    """Whether the calculator may answer an `=` that ends `text` (the completion generated so far).
+
+    The calculator fires in the thinking AND in the visible answer after `</think>` (the base model often
+    writes `<think></think>` and calculates in the visible text), but never:
+      - inside `<answer>...</answer>` (an unclosed `<answer>` anywhere), nor anywhere after an `<answer>` tag
+        has been opened in the visible text (the graded answer is the model's own);
+      - inside a fenced code block (an odd number of ``` markers in the current region, i.e. since `<think>`
+        or since `</think>`), nor inside inline `code` on the current line;
+      - inside an unclosed `{...}` in the current paragraph (JSON objects, dicts; balanced LaTeX braces such as
+        `\\sqrt{2}` are fine).
+    The same rule applies to every calculator-on arm and to rollout generation.
+    """
+    low = text.lower()
+    if low.rfind(_ANSWER_OPEN) > low.rfind(_ANSWER_CLOSE):
+        return False
+    if "</think>" in text:
+        region = text.rsplit("</think>", 1)[1]
+        if _ANSWER_OPEN in region.lower():
+            return False
+    else:
+        region = text.split("<think>", 1)[1] if "<think>" in text else text
+    if region.count("```") % 2 == 1:
+        return False
+    line = region.rsplit("\n", 1)[-1]
+    if line.replace("```", "").count("`") % 2 == 1:
+        return False
+    paragraph = re.split(r"\n[ \t]*\n", region)[-1]
+    if paragraph.count("{") > paragraph.count("}"):
+        return False
+    return True
 
 
 def build_eval_records(
@@ -157,18 +195,48 @@ def build_completion_loss_mask(
     if not injected_char_spans:
         return [1] * len(ids)
 
-    base_offset = completion_text.find(gen_text)
-    if base_offset < 0:
-        reasoning = str(assistant_message.get("reasoning_content") or "")
-        r_comp = completion_text.find(reasoning) if reasoning else -1
-        r_gen = gen_text.find(reasoning) if reasoning else -1
-        if r_comp >= 0 and r_gen >= 0:
-            base_offset = r_comp - r_gen
-        else:
-            raise ValueError("Could not align generated text inside rendered completion_text for loss mask.")
-
-    shifted = [(int(cs) + base_offset, int(ce) + base_offset) for cs, ce in injected_char_spans if ce > cs]
+    shifted = _shift_spans_into_completion(completion_text, assistant_message, gen_text, injected_char_spans)
     return [0 if any(te > cs and ts < ce for cs, ce in shifted) else 1 for ts, te in offsets]
+
+
+def _shift_spans_into_completion(
+    completion_text: str,
+    assistant_message: Mapping[str, Any],
+    gen_text: str,
+    injected_char_spans: Sequence[Sequence[int]],
+) -> List[Tuple[int, int]]:
+    """Map injected character spans of the raw generation onto the rendered completion text.
+
+    Spans in the reasoning and in the visible content (calculator results after `</think>`) are shifted
+    separately, so text the chat row drops (anything before `<think>`) cannot misalign the content spans.
+    """
+    spans = [(int(cs), int(ce)) for cs, ce in injected_char_spans if ce > cs]
+    base = completion_text.find(gen_text)
+    if base >= 0:
+        return [(cs + base, ce + base) for cs, ce in spans]
+
+    reasoning = str(assistant_message.get("reasoning_content") or "")
+    content = str(assistant_message.get("content") or "")
+    close = "</think>"
+    if close in gen_text:
+        c_gen = gen_text.rindex(close) + len(close)
+        head = gen_text[: c_gen - len(close)]
+        r_gen = head.index("<think>") + len("<think>") if "<think>" in head else 0
+    else:
+        c_gen, r_gen = 0, 0
+    block = f"<think>{reasoning}{close}"
+    pos = completion_text.find(block)
+    if pos < 0 or not completion_text[pos + len(block) :].startswith(content):
+        raise ValueError("Could not align generated text inside rendered completion_text for loss mask.")
+    r_comp = pos + len("<think>")
+    c_comp = pos + len(block)
+    out: List[Tuple[int, int]] = []
+    for cs, ce in spans:
+        if cs >= c_gen:
+            out.append((cs - c_gen + c_comp, ce - c_gen + c_comp))
+        elif cs >= r_gen and ce <= c_gen - len(close):
+            out.append((cs - r_gen + r_comp, ce - r_gen + r_comp))
+    return out
 
 
 def make_offline_grpo_row(

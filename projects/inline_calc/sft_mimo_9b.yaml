@@ -59,9 +59,12 @@ output_dir: checkpoints/inline-calc/sft-mimo-9b-lora
 eval_strategy: steps
 eval_steps: 25
 save_strategy: steps
-save_steps: 70
+# ~213 steps in total; a checkpoint every 35 bounds the work lost to an interruption. run_modal.py always passes
+# --resume_from_checkpoint=true (newest complete checkpoint, else a fresh start). save_only_model: false keeps the
+# optimizer and RNG state for an exact resume (LoRA optimizer state is small); at most 2 checkpoints are kept.
+save_steps: 35
 save_total_limit: 2
-save_only_model: true
+save_only_model: false
 
 # --- Logging ---
 logging_steps: 5

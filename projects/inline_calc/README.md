@@ -7,12 +7,24 @@ Goal: fewer thinking tokens per correct answer on engineering arithmetic, at equ
 
 It is not a set of weights. It is `calc_coprocessor.py`, a safe Python AST calculator (arithmetic, trig in
 degrees and radians, `sqrt`, `aabb_gap`, `rot_extent`; no names, no attribute access, size limits). During
-generation, while the model is still inside `<think>` (it has not written `</think>`), every time its text ends
-in `=` right after an expression the calculator can evaluate, the exact result is injected as the next tokens:
+generation, every time the model's text ends in `=` right after an expression the calculator can evaluate, the
+result is injected as the next tokens:
 
 ```
 Inner width: 120.5 - 2 * 2.5 - 2 * 1.5 = 112.5 mm.     <- "112.5" was injected, not sampled
 ```
+
+Where it fires (`graft_common.calc_zone_allows`, the same rule for every calculator-on arm and for rollouts):
+inside the thinking and in the visible text after `</think>` (the base model often writes `<think></think>` and
+calculates in the visible answer), but never inside `<answer>...</answer>` or after an answer tag was opened,
+never inside a code fence or inline code, and never inside an unclosed `{...}` of the current paragraph (JSON).
+
+Result format: integers exact; an exact decimal with at most 10 significant digits exact (`35.76`,
+`5453.8225`); anything else rounded to 7 significant digits but at least 3 decimal places, fixed-point, no
+trailing zeros (`4286.037`, `0.8047902`). The first smoke run injected `4286.361436984312`, which the model then
+re-derived by hand until it ran out of tokens. The rounding error (at most 5e-4) is far inside the verifier's
+0.01 mm / 0.05 deg tolerances, and the SFT traces are built from the same calculator output, so training data
+and inference look alike.
 
 The model is then fine-tuned with Halo (SFT, then offline GRPO) to write such expressions and to accept the
 injected results instead of re-checking them.
@@ -30,7 +42,8 @@ injected results instead of re-checking them.
 | 7. Merge | as step 4 | full checkpoint, published as the submission model |
 | 8. Eval | see below | JSON summary |
 
-`run_modal.py` runs all of this on one Modal B200 (`--stage smoke|data|sft|grpo|eval|publish`). Round N > 1
+`run_modal.py` runs all of this on one Modal B200 (`--stage smoke|data|sft|grpo|eval|publish|all`); see
+[Running on Modal](#running-on-modal) for resuming and monitoring. Round N > 1
 of GRPO starts from round N-1's merged model and trains on its own `offline_grpo_r<N>.jsonl` (the launcher
 writes a per-round copy of the config, because Halo does not take `dataset` on the command line).
 
@@ -59,11 +72,16 @@ stack-ups, ±0.01 mm), `trig3d` (3D trigonometry and 2-link kinematics, ±0.02 m
 (parametric clash-free AABB assemblies checked at three slider settings). Assembly problems vary in
 arrangement axis, part count (4 to 9 parts) and fixed design constants; the gold answer is the split key, so no
 gold appears in two splits. Only the single `<answer>...</answer>` after the thinking is graded, with no
-fallback to numbers elsewhere in the text.
+fallback to numbers elsewhere in the text. The assembly prompt states one format (the JSON directly between
+answer tags, no code fence). Because the base model habitually ends with a fenced JSON block, the assembly
+verifier also accepts, only when no answer tag appears after the thinking, exactly one ```` ```json ```` fence
+that is the last thing in the response. A second fence, an unlabelled or other-language fence, text after it,
+or a fence only inside the thinking fails; JSON elsewhere is never graded. Both arms use the same verifier.
 
 ### Reward (`calc_reward.py`)
 
-Verifier reward in [0, 1] (credit only for a well-formed answer), plus up to +0.10 for concise thinking (full
+Verifier reward in [0, 1] (credit only for a well-formed answer: the answer tag, or for assembly the single
+trailing ```` ```json ```` fence), plus up to +0.10 for concise thinking (full
 up to 900 thinking characters, linear to 0 at 8000) only when the answer passes, there is exactly one
 non-empty think block, and nothing but `<answer>...</answer>` appears after `</think>`, minus 0.08 per recheck
 phrase ("wait", "double-check", ...) after the first `=` inside `<think>` or anywhere in non-answer text
@@ -90,13 +108,58 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
   `AutoModelForImageTextToText` (as Halo does) and fails if text weights are missing.
 - The same tokenizer and chat template (the base model's) are used for every arm.
 - `--limit N` keeps N problems per tier for a smoke run.
+- `--out-preds` rows are appended and fsynced as each batch finishes, with a `<file>.config.json` sidecar
+  holding the config fingerprint (model, calculator arm, split, problem-set digest, sampling, budget, protocol
+  version). A rerun with the same config skips the (seed, problem) pairs already saved and rebuilds the summary
+  JSON from the file; a different config is refused (`--restart` archives the old files as `*.stale-<time>`).
+  Each batch's seed is fixed by its position, so a resumed run samples as an uninterrupted one would.
+  `--dump-offline-grpo` resumes the same way, per prompt group (`<out>.progress.jsonl` is the source of truth).
 
 The headline comparison is base vs trained with the calculator on (the same command for both); the calc-off
 arms show how much of the change comes from the calculator and how much from the weights.
 
+The predictions JSONL also records the injected strings (`injected_text`) per problem.
+
 Runtime estimate (not measured yet): Hugging Face `generate` on one B200 at batch 75. The base model thinks
 long, so a batch runs close to the 16k cap: roughly 15 to 30 minutes per seed, about 1 to 1.5 hours per base
 arm for three seeds. A trained model that thinks in a few hundred tokens should take minutes per arm.
+
+## Running on Modal
+
+Every command runs the chain in a small remote orchestrator, so with `--detach` it continues when this machine
+sleeps or disconnects. Run from the repository root:
+
+```bash
+modal run --detach projects/inline_calc/run_modal.py --stage smoke                      # 2 problems/tier, base, calc off+on
+modal run --detach projects/inline_calc/run_modal.py --stage smoke --smoke-per-tier 5
+modal run --detach projects/inline_calc/run_modal.py --stage all --hf-user Johndo3     # data, base eval, SFT, GRPO r1, eval
+```
+
+**Resume.** Rerun the same command. Finished steps are skipped (each writes `markers/<step>.done.json` with its
+config fingerprint), evaluation and rollouts continue from the saved rows, and SFT/GRPO continue from the
+newest complete `checkpoint-N` (the launcher always passes `--resume_from_checkpoint=true`; the configs save
+every 35 / 10 steps, keep 2 checkpoints, and save optimizer state for an exact resume). A step whose settings
+changed since it started or finished is refused; `--force` discards that stage's outputs and redoes it (use it
+with a single `--stage`, not with `all`).
+
+**Cost safety.** A child command with no output and no progress-file update for `--stall-min` minutes (default
+15; generation prints a heartbeat every minute, training logs every few steps) is killed and its GPU function
+fails at once. Each step has its own timeout (`TIMEOUT_MIN` in `run_modal.py`: smoke 45 min, eval 4 h per
+model, SFT 4 h, rollouts 6 h, GRPO 4 h); `--timeout-min N` overrides it for every step of a run. A step that
+times out resumes on the next run. The Volume is committed every `--commit-min` minutes (default 5) and after
+each command, on top of Modal's own background commits. The workspace spend limit (Modal dashboard, Settings,
+Usage and limits) is the final backstop: set it before a long run.
+
+**Progress.**
+
+```bash
+modal app list                                        # is halo-inline-calc running? note its ap-... ID
+modal app logs ap-XXXX -f                             # live log: [run]/[skip]/[done], per-batch progress, heartbeats
+modal volume ls halo-runs inline_calc/markers         # finished (*.done.json) and started steps
+modal volume ls halo-runs inline_calc/evals
+modal volume get halo-runs inline_calc/evals/base_on.json -   # summary so far ("complete": false while running)
+modal app stop ap-XXXX                                # stop it; a rerun resumes
+```
 
 ## Tests (CPU, no GPU, no model download except the chat template)
 
@@ -104,6 +167,8 @@ arm for three seeds. A trained model that thinks in a few hundred tokens should 
 cd projects/inline_calc
 python3 test_geo_bench.py        # benchmark, verifier, adversarial cases, reward loopholes, data rows, gate data
 python3 test_chat_template.py    # SFT and GRPO rows render one think block under the real template
+python3 test_inline_fixes.py     # result precision, where the calculator fires, assembly answer format, loss mask
+python3 test_resume.py           # durable JSONL, fingerprints, stage markers, stall watchdog, eval/rollout resume
 ```
 
 ## Known limitations
@@ -121,7 +186,8 @@ python3 test_chat_template.py    # SFT and GRPO rows render one think block unde
   procedurally generated positives (benchmark thinking lines) and negatives (code with `=`, assignments, prose),
   held out by problem, and reports held-out accuracy and false-positive rate. It has not been validated on a
   GPU; the default trigger (`--calc on`) is deterministic.
-- **Not measured yet:** runtime, accuracy, whether the base model writes expressions the calculator parses, and
-  whether HF generation of the hybrid-attention Qwen3.5 architecture is fast enough in the image.
+- **Not measured yet:** runtime, accuracy at full scale, and whether HF generation of the hybrid-attention
+  Qwen3.5 architecture is fast enough in the image. The first smoke run (2 problems per tier) showed the base
+  model does write parseable expressions, often in the visible answer after an empty `<think></think>`.
 - The benchmark is synthetic and narrow (AABB geometry, closed-form arithmetic); gains here say nothing about
   general reasoning.

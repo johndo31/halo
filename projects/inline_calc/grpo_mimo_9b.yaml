@@ -71,9 +71,11 @@ output_dir: checkpoints/inline-calc/grpo-mimo-9b-lora
 eval_strategy: steps
 eval_steps: 50
 save_strategy: steps
-save_steps: 100
+# About 27 optimizer steps per round (~430 rows / 16), so save every 10 to make an interruption cheap.
+# run_modal.py always passes --resume_from_checkpoint=true; save_only_model: false gives an exact resume.
+save_steps: 10
 save_total_limit: 2
-save_only_model: true
+save_only_model: false
 
 # --- Eval-time generation off (a 9B model generating 50 long thinking samples per eval is slow) ---
 generate_eval_examples: false

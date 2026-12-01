@@ -2,35 +2,55 @@
 
 Runs Halo's public image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`) with no extra installs and keeps
 files on the Modal Volume `halo-runs` (see human-docs/modal.md). Secrets are referenced by name only:
-the Modal secret `huggingface-secret` must define `HF_TOKEN` (attached to stages that support Hub uploads).
+the Modal secret `huggingface-secret` must define `HF_TOKEN` (attached to stages that upload to the Hub).
 
-One-time setup:
-    modal setup
-    modal secret create huggingface-secret HF_TOKEN=<your token>
+Cost safety and restartability:
+- The chain runs in a small remote CPU function (`orchestrate`), so with `modal run --detach` it keeps going
+  when the local machine sleeps or disconnects.
+- Every child command runs under a stall watchdog: no output and no progress-file update for `--stall-min`
+  minutes (default 15) kills it and fails the GPU function at once. Each step has its own timeout
+  (TIMEOUT_MIN; `--timeout-min` overrides it for every step of the run).
+- Results are appended and fsynced per problem / rollout group, the Volume is committed every `--commit-min`
+  minutes and at the end of each command, training resumes from its newest complete checkpoint, and every
+  step writes a DONE marker with its config fingerprint. Rerunning a command resumes where it stopped; a
+  finished step is a no-op unless `--force`; a changed config is refused instead of mixed.
 
-Run from the repository root:
-    # Cheapest end-to-end check first (one GPU, a few minutes): base model, 2 problems per tier, 1 seed
-    modal run projects/inline_calc/run_modal.py --stage smoke
-
-    modal run projects/inline_calc/run_modal.py --stage data --hf-user Johndo3      # CPU only; publishes the SFT data
-    modal run projects/inline_calc/run_modal.py --stage sft                           # SFT + merge
-    modal run projects/inline_calc/run_modal.py --stage grpo --round-idx 1            # rollouts + GRPO + merge
-    modal run projects/inline_calc/run_modal.py --stage grpo --round-idx 2            # next round, its own rollout file
-    modal run projects/inline_calc/run_modal.py --stage eval --model-tag grpo-r1      # 4 arms x 3 seeds
-    modal run projects/inline_calc/run_modal.py --stage publish --model-tag grpo-r1 --hf-user Johndo3
+Run from the repository root (README.md: resuming, monitoring):
+    modal run --detach projects/inline_calc/run_modal.py --stage smoke                  # base model, 2 problems/tier
+    modal run --detach projects/inline_calc/run_modal.py --stage data --hf-user Johndo3
+    modal run --detach projects/inline_calc/run_modal.py --stage sft
+    modal run --detach projects/inline_calc/run_modal.py --stage grpo --round-idx 1
+    modal run --detach projects/inline_calc/run_modal.py --stage eval --model-tag grpo-r1
+    modal run --detach projects/inline_calc/run_modal.py --stage publish --model-tag grpo-r1 --hf-user Johndo3
+    modal run --detach projects/inline_calc/run_modal.py --stage all --hf-user Johndo3
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import subprocess
+import shutil
+import sys
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import modal
 
 LOCAL_PROJECT_DIR = Path(__file__).resolve().parent
+# Locally the sibling module sits next to this file; in the containers it is on PYTHONPATH (image env below).
+sys.path.insert(0, str(LOCAL_PROJECT_DIR))
+
+from run_state import (  # noqa: E402
+    begin_stage,
+    clear_stage,
+    config_fingerprint,
+    finish_stage,
+    run_watched,
+    stage_status,
+)
+
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
 REPO = "/workspace"  # the Halo checkout inside the image
 PROJECT = "projects/inline_calc"
@@ -40,8 +60,22 @@ DATA = f"{ROOT}/data"
 CKPT = f"{ROOT}/checkpoints"
 EVALS = f"{ROOT}/evals"
 CONFIGS = f"{ROOT}/configs"
+MARKERS = f"{ROOT}/markers"
 HF_SECRET_NAME = "huggingface-secret"  # Modal secret holding HF_TOKEN; never hardcode a token here
 GPU = "B200"  # one GPU type for every GPU stage
+
+# Per-step wall-clock bounds in minutes; a step that hits one resumes on the next run. Estimates, not measured.
+TIMEOUT_MIN: Dict[str, int] = {
+    "data": 30,
+    "upload": 60,
+    "smoke": 45,  # base model, both arms, 2 problems per tier, 4k tokens
+    "eval": 240,  # one model, both calculator arms, 3 seeds x 150 problems at up to 16k tokens
+    "sft": 240,  # SFT + merge
+    "rollouts": 360,  # 450 prompts x 8 generations at up to 8k tokens
+    "grpo": 240,  # offline GRPO + merge
+    "publish": 90,
+}
+ORCHESTRATOR_TIMEOUT_S = 24 * 3600  # Modal's maximum; the orchestrator only waits (0.25 CPU)
 
 app = modal.App("halo-inline-calc")
 
@@ -51,6 +85,7 @@ image = (
     .env(
         {
             "PYTHONPATH": f"{REPO}:{REPO}/{PROJECT}",
+            "PYTHONUNBUFFERED": "1",
             "CUDA_DEVICE_MAX_CONNECTIONS": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "HF_HOME": f"{VOL}/hf",
@@ -60,21 +95,63 @@ image = (
             "HALO_IN_CONTAINER": "1",
         }
     )
-    .add_local_dir(str(LOCAL_PROJECT_DIR), remote_path=f"{REPO}/{PROJECT}")
+    .add_local_dir(str(LOCAL_PROJECT_DIR), remote_path=f"{REPO}/{PROJECT}", ignore=["runs", "**/__pycache__"])
 )
 
 volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 hf_secret = modal.Secret.from_name(HF_SECRET_NAME)
 
 
+# -------------------------------------------------------------------------------------------------
+# Helpers (run inside the containers)
+# -------------------------------------------------------------------------------------------------
+
+
 def _ensure_dirs() -> None:
-    for d in (f"{VOL}/hf/datasets", f"{VOL}/tmp", DATA, CKPT, EVALS, CONFIGS):
+    for d in (f"{VOL}/hf/datasets", f"{VOL}/tmp", DATA, CKPT, EVALS, CONFIGS, MARKERS):
         Path(d).mkdir(parents=True, exist_ok=True)
 
 
-def _run(cmd: list[str]) -> None:
+def _commit() -> None:
+    os.sync()  # flush pending writes before the snapshot (Volumes v2)
+    volume.commit()
+
+
+def _run(cmd: List[str], opts: Dict[str, Any], progress_paths: Tuple[str, ...] = ()) -> None:
+    """Run a child command under the stall watchdog, committing the Volume every `commit_min` minutes and at the end."""
     print(f"\n>>> {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True, cwd=REPO)
+    run_watched(
+        cmd,
+        cwd=REPO,
+        stall_seconds=float(opts["stall_min"]) * 60,
+        progress_paths=[Path(p) for p in progress_paths],
+        tick=_commit,
+        tick_seconds=float(opts["commit_min"]) * 60,
+    )
+    _commit()
+
+
+def _begin(key: str, cfg: Dict[str, Any], force: bool) -> Optional[str]:
+    """Fingerprint of a step to run now, or None if it already finished with this config."""
+    fp = config_fingerprint(cfg)
+    if force:
+        clear_stage(Path(MARKERS), key)
+    elif stage_status(Path(MARKERS), key, fp) == "done":
+        print(f"[skip] {key}: done with config {fp}", flush=True)
+        return None
+    begin_stage(Path(MARKERS), key, fp, cfg)
+    _commit()
+    return fp
+
+
+def _finish(key: str, cfg: Dict[str, Any], fp: str, **extra: Any) -> None:
+    finish_stage(Path(MARKERS), key, fp, cfg, **extra)
+    _commit()
+    print(f"[done] {key} ({fp})", flush=True)
+
+
+def _file_sha(path: str) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
 
 
 def _render_config(src_name: str, dst: str, dataset: str) -> str:
@@ -87,19 +164,6 @@ def _render_config(src_name: str, dst: str, dataset: str) -> str:
     return dst
 
 
-def _merge(adapter_dir: str, merged_dir: str) -> None:
-    _run(
-        [
-            "python",
-            "scripts/after_training/merge_peft_adapters.py",
-            "--adapter_dir",
-            adapter_dir,
-            "--output_dir",
-            merged_dir,
-        ]
-    )
-
-
 def _model_dir(tag: str) -> str:
     """`base` -> the hub model; `sft` / `grpo-r<N>` -> the merged checkpoint on the volume."""
     if tag == "base":
@@ -107,8 +171,42 @@ def _model_dir(tag: str) -> str:
     return f"{CKPT}/{tag}-merged"
 
 
-def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_repo: str | None = None) -> None:
-    from huggingface_hub import HfApi
+def _prepare_train_dir(out_dir: str) -> None:
+    """Halo resumes from the newest complete `checkpoint-N`. A directory without one holds nothing to resume and
+    would trip Halo's non-empty output_dir guard, so it is cleared."""
+    p = Path(out_dir)
+    if p.exists() and not any(re.fullmatch(r"checkpoint-\d+", c.name) for c in p.iterdir() if c.is_dir()):
+        print(f"[train] {out_dir} has no checkpoint to resume from; starting fresh", flush=True)
+        shutil.rmtree(p)
+
+
+def _wipe(*paths: str) -> None:
+    for p in paths:
+        if Path(p).is_dir():
+            shutil.rmtree(p)
+        elif Path(p).exists():
+            Path(p).unlink()
+
+
+def _train_and_merge(
+    key: str, cfg: Dict[str, Any], fp: str, train_cmd: List[str], lora: str, merged: str, opts: Dict[str, Any]
+) -> None:
+    """Train with `--resume_from_checkpoint=true` (newest complete checkpoint, else fresh), then merge. Training is
+    skipped when its own marker says it finished with this config."""
+    sub = f"{key}.train"
+    if stage_status(Path(MARKERS), sub, fp) != "done":
+        begin_stage(Path(MARKERS), sub, fp, cfg)
+        _prepare_train_dir(lora)
+        _run([*train_cmd, f"--output_dir={lora}", "--resume_from_checkpoint=true"], opts, progress_paths=(lora,))
+        finish_stage(Path(MARKERS), sub, fp, cfg)
+        _commit()
+    _wipe(merged)  # a merge that did not finish (the step's DONE marker is written after it)
+    _run(["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir", lora, "--output_dir", merged],
+         opts, progress_paths=(merged,))
+
+
+def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_repo: Optional[str] = None) -> None:
+    from huggingface_hub import HfApi  # noqa: PLC0415 - only in the image, not on the launching machine
 
     token = os.environ.get("HF_TOKEN")
     if not token:
@@ -125,130 +223,266 @@ def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_rep
 
 
 # -------------------------------------------------------------------------------------------------
-# Stages
+# Step functions: each takes its key and config from the plan, and is idempotent and resumable
 # -------------------------------------------------------------------------------------------------
 
 
-@app.function(image=image, cpu=4.0, volumes={VOL: volume}, secrets=[hf_secret], timeout=3600)
-def prep_data(hf_user: str = "", private: bool = True, n_train: int = 1200, n_val: int = 150, n_test: int = 150) -> None:
-    """CPU only: generate the splits and SFT rows; optionally publish the SFT rows as <hf_user>/inline-calc-sft."""
+@app.function(image=image, cpu=4.0, volumes={VOL: volume}, timeout=TIMEOUT_MIN["data"] * 60)
+def prep_data(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """CPU only: generate the splits and SFT rows (deterministic, so a rerun rewrites identical files)."""
     _ensure_dirs()
-    _run(
-        ["python", f"{PROJECT}/generate_dataset.py", "--out", DATA,
-         "--n-train", str(n_train), "--n-val", str(n_val), "--n-test", str(n_test)]
-    )
-    if hf_user:
-        _upload(f"{DATA}/sft_train.jsonl", f"{hf_user}/inline-calc-sft", "dataset", private, "data/train.jsonl")
-    volume.commit()
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    _run(["python", f"{PROJECT}/generate_dataset.py", "--out", DATA, "--n-train", str(cfg["n_train"]),
+          "--n-val", str(cfg["n_val"]), "--n-test", str(cfg["n_test"])], opts)
+    _finish(key, cfg, fp)
 
 
-@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=2 * 3600)
-def smoke() -> None:
-    """Few-minute check of the whole eval path on the base model (2 problems per tier, 1 seed, both arms)."""
+@app.function(image=image, cpu=2.0, volumes={VOL: volume}, secrets=[hf_secret], timeout=TIMEOUT_MIN["upload"] * 60)
+def upload_file(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """Publish one volume file as `path_in_repo` of a Hub dataset (re-uploading overwrites)."""
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    _upload(cfg["local"], cfg["repo_id"], "dataset", cfg["private"], cfg["path_in_repo"])
+    _finish(key, cfg, fp, local_sha=_file_sha(cfg["local"]))
+
+
+@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["eval"] * 60)
+def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> None:
+    """Score one model under one or more calculator arms in one container (one model load per arm, one image start).
+
+    Each arm appends per-problem rows to its JSONL as batches finish and resumes from it on a rerun.
+    """
     _ensure_dirs()
-    for calc in ("off", "on"):
-        _run(
-            ["python", f"{PROJECT}/eval_inline_calc.py", "--model", BASE_MODEL, "--calc", calc, "--limit", "2",
-             "--seeds", "0", "--max-new-tokens", "4096", "--out-json", f"{EVALS}/smoke_base_{calc}.json",
-             "--out-preds", f"{EVALS}/smoke_base_{calc}.jsonl"]
-        )
-    volume.commit()
+    for arm in arms:
+        key, cfg = arm["key"], arm["cfg"]
+        fp = _begin(key, cfg, force)
+        if fp is None:
+            continue
+        stem = f"{EVALS}/{arm['stem']}"
+        cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", _model_dir(cfg["model_tag"]),
+               "--calc", cfg["calc"], "--seeds", *[str(s) for s in cfg["seeds"]],
+               "--max-new-tokens", str(cfg["max_new_tokens"]),
+               "--out-json", f"{stem}.json", "--out-preds", f"{stem}.jsonl"]
+        if cfg["limit"]:
+            cmd += ["--limit", str(cfg["limit"])]
+        if force:
+            cmd.append("--restart")
+        _run(cmd, opts, progress_paths=(f"{stem}.jsonl",))
+        _finish(key, cfg, fp, accuracy=json.loads(Path(f"{stem}.json").read_text()).get("accuracy"))
 
 
-@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=8 * 3600)
-def eval_arms(model_tag: str = "base", calcs: str = "off,on", seeds: str = "0,1,2", limit: int = 0) -> None:
-    """Score one model under the given calculator arms (each over all seeds)."""
-    _ensure_dirs()
-    model = _model_dir(model_tag)
-    for calc in calcs.split(","):
-        cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", model, "--calc", calc,
-               "--seeds", *seeds.split(","),
-               "--out-json", f"{EVALS}/{model_tag}_{calc}.json", "--out-preds", f"{EVALS}/{model_tag}_{calc}.jsonl"]
-        if limit:
-            cmd += ["--limit", str(limit)]
-        _run(cmd)
-        volume.commit()
-
-
-@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=6 * 3600)
-def train_sft() -> None:
+@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["sft"] * 60)
+def train_sft(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
     """SFT on the generated rows (local copy of the published dataset), then merge into a full checkpoint."""
     _ensure_dirs()
-    cfg = _render_config("sft_mimo_9b.yaml", f"{CONFIGS}/sft.yaml", f"{DATA}/sft_train.jsonl")
-    lora = f"{CKPT}/sft-lora"
-    _run(["python", "scripts/training/sft.py", cfg, f"--output_dir={lora}"])
-    _merge(lora, _model_dir("sft"))
-    volume.commit()
+    lora, merged = f"{CKPT}/sft-lora", _model_dir("sft")
+    if force:
+        clear_stage(Path(MARKERS), f"{key}.train")
+        _wipe(lora, merged)
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    sft_cfg = _render_config("sft_mimo_9b.yaml", f"{CONFIGS}/sft.yaml", f"{DATA}/sft_train.jsonl")
+    _train_and_merge(key, cfg, fp, ["python", "scripts/training/sft.py", sft_cfg], lora, merged, opts)
+    _finish(key, cfg, fp)
 
 
-@app.function(image=image, gpu=GPU, volumes={VOL: volume}, secrets=[hf_secret], timeout=10 * 3600)
-def grpo_round(
-    round_idx: int = 1,
-    num_generations: int = 8,
-    per_tier: int = 150,
-    max_new_tokens: int = 8192,
-    hf_user: str = "",
-    private: bool = True,
-) -> None:
-    """One offline GRPO round from the previous merged policy, with its own rollout file and config."""
+@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["rollouts"] * 60)
+def grpo_rollouts(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """Scored rollouts of the previous merged policy, appended per prompt group (resumable)."""
     _ensure_dirs()
-    init = _model_dir("sft" if round_idx == 1 else f"grpo-r{round_idx - 1}")
+    init = _model_dir(cfg["init_tag"])
     if not Path(init).exists():
         raise RuntimeError(f"Missing initial policy {init}: run the previous stage first.")
-    rollouts = f"{DATA}/offline_grpo_r{round_idx}.jsonl"
-    _run(
-        ["python", f"{PROJECT}/eval_inline_calc.py", "--model", init, "--calc", "on", "--split", "train",
-         "--per-tier", str(per_tier), "--num-generations", str(num_generations),
-         "--max-new-tokens", str(max_new_tokens), "--seeds", str(100 + round_idx),
-         "--dump-offline-grpo", rollouts]
-    )
-    volume.commit()
-    if hf_user:
-        _upload(rollouts, f"{hf_user}/inline-calc-grpo-r{round_idx}", "dataset", private, "data/train.jsonl")
-    cfg = _render_config("grpo_mimo_9b.yaml", f"{CONFIGS}/grpo_r{round_idx}.yaml", rollouts)
-    lora = f"{CKPT}/grpo-r{round_idx}-lora"
-    _run(["python", "scripts/training/grpo/offline.py", cfg, f"--model_name_or_path={init}", f"--output_dir={lora}"])
-    _merge(lora, _model_dir(f"grpo-r{round_idx}"))
-    volume.commit()
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    rollouts = cfg["rollouts"]
+    cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", init, "--calc", "on", "--split", "train",
+           "--per-tier", str(cfg["per_tier"]), "--num-generations", str(cfg["num_generations"]),
+           "--max-new-tokens", str(cfg["max_new_tokens"]), "--seeds", str(cfg["seed"]),
+           "--dump-offline-grpo", rollouts]
+    if force:
+        cmd.append("--restart")
+    _run(cmd, opts, progress_paths=(str(Path(rollouts).with_suffix(".progress.jsonl")),))
+    _finish(key, cfg, fp, rollouts_sha=_file_sha(rollouts))
 
 
-@app.function(image=image, cpu=4.0, memory=65536, volumes={VOL: volume}, secrets=[hf_secret], timeout=3 * 3600)
-def publish(model_tag: str, hf_user: str, private: bool = True) -> None:
+@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["grpo"] * 60)
+def grpo_train(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """One offline GRPO round from the previous merged policy on its own rollout file, then merge."""
+    _ensure_dirs()
+    r = cfg["round_idx"]
+    lora, merged = f"{CKPT}/grpo-r{r}-lora", _model_dir(f"grpo-r{r}")
+    if force:
+        clear_stage(Path(MARKERS), f"{key}.train")
+        _wipe(lora, merged)
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    init = _model_dir(cfg["init_tag"])
+    grpo_cfg = _render_config("grpo_mimo_9b.yaml", f"{CONFIGS}/grpo_r{r}.yaml", cfg["rollouts"])
+    cmd = ["python", "scripts/training/grpo/offline.py", grpo_cfg, f"--model_name_or_path={init}"]
+    _train_and_merge(key, cfg, fp, cmd, lora, merged, opts)
+    _finish(key, cfg, fp)
+
+
+@app.function(image=image, cpu=4.0, memory=65536, volumes={VOL: volume}, secrets=[hf_secret],
+              timeout=TIMEOUT_MIN["publish"] * 60)
+def publish(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
     """Upload a merged checkpoint (with the base tokenizer and chat template) as <hf_user>/inline-calc-mimo-9b-<tag>."""
-    from transformers import AutoTokenizer
+    from transformers import AutoTokenizer  # noqa: PLC0415 - only in the image
 
-    model_dir = _model_dir(model_tag)
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    model_dir = _model_dir(cfg["model_tag"])
     if not Path(model_dir).exists():
         raise RuntimeError(f"Missing {model_dir}")
     if not (Path(model_dir) / "tokenizer_config.json").exists():
         AutoTokenizer.from_pretrained(BASE_MODEL).save_pretrained(model_dir)
-    _upload(model_dir, f"{hf_user}/inline-calc-mimo-9b-{model_tag}", "model", private)
-    summary = {p.name: json.loads(p.read_text()).get("accuracy") for p in Path(EVALS).glob(f"{model_tag}_*.json")}
-    print(json.dumps(summary, indent=2))
+    _upload(model_dir, f"{cfg['hf_user']}/inline-calc-mimo-9b-{cfg['model_tag']}", "model", cfg["private"])
+    tag = cfg["model_tag"]
+    print(json.dumps({p.name: json.loads(p.read_text()).get("accuracy") for p in Path(EVALS).glob(f"{tag}_*.json")}))
+    _finish(key, cfg, fp)
+
+
+# -------------------------------------------------------------------------------------------------
+# Plan and orchestrator
+# -------------------------------------------------------------------------------------------------
+
+
+def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, max_new_tokens: int,
+               prefix: str = "", kind: str = "eval") -> Dict[str, Any]:
+    arms = []
+    for calc in calcs:
+        cfg = {"model_tag": model_tag, "calc": calc, "seeds": seeds, "limit": limit, "max_new_tokens": max_new_tokens}
+        stem = f"{prefix}{model_tag}_{calc}"
+        arms.append({"key": f"{kind}-{stem}", "cfg": cfg, "stem": stem})
+    return {"fn": "eval_arms", "kind": kind, "arms": arms}
+
+
+def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The ordered steps of a stage, each {"fn", "kind", "key", "cfg"} (eval steps carry "arms" instead)."""
+    hf_user, private = p["hf_user"], p["private"]
+    data_cfg = {"n_train": 1200, "n_val": 150, "n_test": 150}
+    data = [{"fn": "prep_data", "kind": "data", "key": "data", "cfg": data_cfg}]
+    if hf_user:
+        data.append({"fn": "upload_file", "kind": "upload", "key": f"upload-sft-data-{hf_user}",
+                     "cfg": {"local": f"{DATA}/sft_train.jsonl", "repo_id": f"{hf_user}/inline-calc-sft",
+                             "path_in_repo": "data/train.jsonl", "private": private, "data": data_cfg}})
+    sft = [{"fn": "train_sft", "kind": "sft", "key": "sft", "cfg": {"data": data_cfg, "yaml_sha": p["sft_yaml_sha"]}}]
+
+    def grpo(r: int) -> List[Dict[str, Any]]:
+        init_tag = "sft" if r == 1 else f"grpo-r{r - 1}"
+        roll = {"round_idx": r, "init_tag": init_tag, "per_tier": 150, "num_generations": 8, "max_new_tokens": 8192,
+                "seed": 100 + r, "rollouts": f"{DATA}/offline_grpo_r{r}.jsonl"}
+        steps = [{"fn": "grpo_rollouts", "kind": "rollouts", "key": f"rollouts-r{r}", "cfg": roll}]
+        if hf_user:
+            steps.append({"fn": "upload_file", "kind": "upload", "key": f"upload-grpo-r{r}-{hf_user}",
+                          "cfg": {"local": roll["rollouts"], "repo_id": f"{hf_user}/inline-calc-grpo-r{r}",
+                                  "path_in_repo": "data/train.jsonl", "private": private, "rollout_cfg": roll}})
+        steps.append({"fn": "grpo_train", "kind": "grpo", "key": f"grpo-r{r}",
+                      "cfg": {"round_idx": r, "init_tag": init_tag, "rollouts": roll["rollouts"],
+                              "rollout_cfg": roll, "yaml_sha": p["grpo_yaml_sha"]}})
+        return steps
+
+    full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 16384}
+    if stage == "smoke":
+        n = int(p["smoke_per_tier"])
+        if n < 1:
+            raise SystemExit("--smoke-per-tier must be >= 1")
+        return [_eval_step("base", ["off", "on"], [0], n, 4096, prefix=f"smoke_n{n}_", kind="smoke")]
+    if stage == "data":
+        return data
+    if stage == "sft":
+        return sft
+    if stage == "grpo":
+        return grpo(int(p["round_idx"]))
+    if stage == "eval":
+        return [_eval_step("base", ["off", "on"], **full), _eval_step(p["model_tag"], ["off", "on"], **full)]
+    if stage == "publish":
+        if not hf_user:
+            raise SystemExit("--hf-user is required for publish")
+        return [{"fn": "publish", "kind": "publish", "key": f"publish-{p['model_tag']}-{hf_user}",
+                 "cfg": {"model_tag": p["model_tag"], "hf_user": hf_user, "private": private}}]
+    if stage == "all":
+        return [*data, _eval_step("base", ["off", "on"], **full), *sft, *grpo(1),
+                _eval_step("grpo-r1", ["off", "on"], **full)]
+    raise SystemExit(f"unknown stage {stage!r}")
+
+
+STEP_FUNCTIONS = {
+    "prep_data": prep_data,
+    "upload_file": upload_file,
+    "eval_arms": eval_arms,
+    "train_sft": train_sft,
+    "grpo_rollouts": grpo_rollouts,
+    "grpo_train": grpo_train,
+    "publish": publish,
+}
+
+
+def _is_done(key: str, cfg: Dict[str, Any]) -> bool:
+    return stage_status(Path(MARKERS), key, config_fingerprint(cfg)) == "done"
+
+
+@app.function(image=image, cpu=0.25, volumes={VOL: volume}, timeout=ORCHESTRATOR_TIMEOUT_S)
+def orchestrate(stage: str, params: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """Run a stage's steps in order. Finished steps are skipped here, so no GPU container starts for them; a step
+    that raises (stall, timeout, error) stops the chain."""
+    _ensure_dirs()
+    for step in build_plan(stage, params):
+        volume.reload()  # see markers committed by the step functions
+        timeout_min = int(opts["timeout_min"]) or TIMEOUT_MIN[step["kind"]]
+        fn = STEP_FUNCTIONS[step["fn"]].with_options(timeout=timeout_min * 60)
+        if step["fn"] == "eval_arms":
+            todo = [a for a in step["arms"] if force or not _is_done(a["key"], a["cfg"])]
+            for a in step["arms"]:
+                if a not in todo:
+                    print(f"[skip] {a['key']}: done", flush=True)
+            if todo:
+                print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min)", flush=True)
+                fn.remote(todo, force, opts)
+            continue
+        if not force and _is_done(step["key"], step["cfg"]):
+            print(f"[skip] {step['key']}: done", flush=True)
+            continue
+        print(f"[run] {step['key']} (timeout {timeout_min} min)", flush=True)
+        fn.remote(step["key"], step["cfg"], force, opts)
+    print(f"[stage {stage}] complete", flush=True)
+
+
+def _local_sha(name: str) -> str:
+    return hashlib.sha256((LOCAL_PROJECT_DIR / name).read_bytes()).hexdigest()[:16]
 
 
 @app.local_entrypoint()
-def main(stage: str = "smoke", hf_user: str = "", round_idx: int = 1, model_tag: str = "grpo-r1") -> None:
-    if stage == "smoke":
-        smoke.remote()
-    elif stage == "data":
-        prep_data.remote(hf_user=hf_user)
-    elif stage == "sft":
-        train_sft.remote()
-    elif stage == "grpo":
-        grpo_round.remote(round_idx=round_idx, hf_user=hf_user)
-    elif stage == "eval":
-        eval_arms.remote(model_tag="base")
-        eval_arms.remote(model_tag=model_tag)
-    elif stage == "publish":
-        if not hf_user:
-            raise SystemExit("--hf-user is required for publish")
-        publish.remote(model_tag=model_tag, hf_user=hf_user)
-    elif stage == "all":
-        prep_data.remote(hf_user=hf_user)
-        eval_arms.remote(model_tag="base")
-        train_sft.remote()
-        grpo_round.remote(round_idx=1, hf_user=hf_user)
-        eval_arms.remote(model_tag="grpo-r1")
-    else:
-        raise SystemExit(f"unknown stage {stage!r}")
+def main(
+    stage: str = "smoke",
+    hf_user: str = "",
+    round_idx: int = 1,
+    model_tag: str = "grpo-r1",
+    smoke_per_tier: int = 2,
+    force: bool = False,
+    public: bool = False,
+    stall_min: float = 15.0,
+    commit_min: float = 5.0,
+    timeout_min: int = 0,
+) -> None:
+    params = {
+        "hf_user": hf_user,
+        "private": not public,
+        "round_idx": round_idx,
+        "model_tag": model_tag,
+        "smoke_per_tier": smoke_per_tier,
+        "sft_yaml_sha": _local_sha("sft_mimo_9b.yaml"),
+        "grpo_yaml_sha": _local_sha("grpo_mimo_9b.yaml"),
+    }
+    opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min}
+    plan = build_plan(stage, params)  # rejects a bad stage before anything starts
+    print(f"[plan] {stage}: {[s.get('key') or [a['key'] for a in s['arms']] for s in plan]}", flush=True)
+    orchestrate.remote(stage, params, force, opts)
