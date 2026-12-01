@@ -1,4 +1,4 @@
-"""Parametric-CAD-Bench: 100% public, procedural 3-tier CAD benchmark & <1 ms verifier.
+"""Engineering-Geometry-Bench: 100% public, procedural 3-tier engineering-geometry benchmark & <1 ms verifier.
 
 Zero private data, zero external dependencies (Python 3.12 stdlib only).
 Compatible with Halo SFT / Online GRPO (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`).
@@ -9,6 +9,11 @@ Tiers:
   - Tier 3 (`assembly`): Parametric clash-free 3D AABB assembly placement evaluated
     across 3 distinct slider configurations via safe AST evaluation (0 interferences,
     0 floating parts, required clearances ±0.01 mm, outer envelope containment).
+    Problems vary structurally (arrangement axis, part counts, fixed design constants),
+    and the gold answer is the split signature, so no gold appears in two splits.
+
+Answers are graded only from the single `<answer>...</answer>` block after the thinking;
+there is no fallback to numbers or JSON elsewhere in the text.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from cad_coprocessor import eval_parametric_expr
+from calc_coprocessor import eval_parametric_expr
 
 # =============================================================================
 # CONSTANTS & DETERMINISTIC SPLIT SEEDS
@@ -59,7 +64,7 @@ _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
 
 @dataclass
-class CADProblem:
+class GeoProblem:
     id: str
     split: str
     tier: str
@@ -137,7 +142,7 @@ def _gen_stackup_candidate(rng: random.Random) -> Tuple[str, str, str, float, Di
             gold = outer_w - 2.0 * t_w - 2.0 * clr
             sig = f"{subtype}:{variant}:{outer_w}:{t_w}:{clr}"
             prompt = (
-                f"A rectangular CAD enclosure has an outer width of {outer_w:.2f} mm, "
+                f"A rectangular enclosure has an outer width of {outer_w:.2f} mm, "
                 f"uniform side wall thickness of {t_w:.2f} mm on both left and right sides, "
                 f"and requires a symmetric horizontal clearance of {clr:.2f} mm between each "
                 f"inner wall face and the PCB edge. What is the maximum PCB width (in mm)? "
@@ -309,7 +314,7 @@ def _gen_trig3d_candidate(rng: random.Random) -> Tuple[str, str, str, float, Dic
             gold = L * math.sin(rad) + W * math.cos(rad) + 2.0 * clr
         sig = f"{subtype}:{axis}:{L}:{W}:{theta}:{clr}"
         prompt = (
-            f"A rectangular CAD module of length L = {L:.2f} mm (along its local X-axis) "
+            f"A rectangular module of length L = {L:.2f} mm (along its local X-axis) "
             f"and width W = {W:.2f} mm (along its local Y-axis) is rotated by {theta:.2f} "
             f"degrees counterclockwise in the XY plane. An axis-aligned housing requires "
             f"{clr:.2f} mm clearance on both ends along the global {axis}-axis. What is the "
@@ -397,14 +402,17 @@ def _gen_trig3d_candidate(rng: random.Random) -> Tuple[str, str, str, float, Dic
     # Inverse kinematics elbow angle (in degrees, ±0.05°)
     d_min = abs(L1 - L2) + 8.0
     d_max = (L1 + L2) - 8.0
-    d = _r2(rng.uniform(d_min, d_max))
-    phi = math.radians(rng.uniform(15.0, 75.0))
-    tx = _r2(d * math.cos(phi))
-    ty = _r2(d * math.sin(phi))
-    r2_val = tx * tx + ty * ty
-    cos_th2 = (r2_val - L1 * L1 - L2 * L2) / (2.0 * L1 * L2)
-    # Guard against numerical edge
-    cos_th2 = max(-0.98, min(0.98, cos_th2))
+    # Resample the target until the elbow is well-conditioned. (Clamping cos(theta2) instead would
+    # make the gold disagree with the stated formula on the rounded prompt values.)
+    while True:
+        d = _r2(rng.uniform(d_min, d_max))
+        phi = math.radians(rng.uniform(15.0, 75.0))
+        tx = _r2(d * math.cos(phi))
+        ty = _r2(d * math.sin(phi))
+        r2_val = tx * tx + ty * ty
+        cos_th2 = (r2_val - L1 * L1 - L2 * L2) / (2.0 * L1 * L2)
+        if abs(cos_th2) <= 0.98:
+            break
     gold = math.degrees(math.acos(cos_th2))
     sig = f"{subtype}:{mode}:{L1}:{L2}:{tx}:{ty}"
     prompt = (
@@ -421,382 +429,433 @@ def _gen_trig3d_candidate(rng: random.Random) -> Tuple[str, str, str, float, Dic
 # =============================================================================
 # TIER 3: PARAMETRIC CLASH-FREE 3D AABB ASSEMBLY PLACEMENT
 # =============================================================================
+#
+# Three archetype families, each structurally varied per problem: the arrangement axis
+# (X or Y), the part count (columns, standoff rails, shafts) and fixed design constants
+# (plain numbers that appear inside the gold expressions). The canonical gold JSON is the
+# problem signature, so the split bucket is a function of the gold itself: no gold answer
+# can appear in two splits, and `generate_tier` keeps golds unique within a split.
+
+_ASSEMBLY_ARCHETYPES: Tuple[str, ...] = ("column_bridge", "enclosure_rails", "shaft_mount")
+_ASSEMBLY_SCALES: Tuple[float, ...] = (1.0, 0.85, 1.2)
+_BOX_KEYS: Tuple[str, ...] = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
+
+
+def _half_steps(lo: float, hi: float) -> List[float]:
+    """Grid lo, lo + 0.5, ..., hi (inclusive)."""
+    n = int(round((hi - lo) / 0.5))
+    return [round(lo + 0.5 * i, 2) for i in range(n + 1)]
+
+
+def _c(x: float) -> str:
+    """Format a fixed design constant for use inside a gold expression."""
+    return _fmt_num(x, decimals=4)
+
+
+def _frame(axis: str, u0: str, u1: str, v0: str, v1: str, z0: str, z1: str) -> Dict[str, str]:
+    """Map an arrangement-frame box (u = arrangement axis, v = the other horizontal axis) to x/y/z."""
+    if axis == "x":
+        return {"x_min": u0, "x_max": u1, "y_min": v0, "y_max": v1, "z_min": z0, "z_max": z1}
+    return {"x_min": v0, "x_max": v1, "y_min": u0, "y_max": u1, "z_min": z0, "z_max": z1}
+
+
+def _uv(axis: str) -> Tuple[str, str, str]:
+    """Return (U length param, V length param, v axis name) for an arrangement axis."""
+    return ("W", "D", "y") if axis == "x" else ("D", "W", "x")
+
+
+def _times(k: int, term: str) -> str:
+    """`k * (term)` written without redundant coefficients."""
+    if k == 0:
+        return "0"
+    if k == 1:
+        return term
+    return f"{k} * {term}"
+
+
+def _env_box(u_len: str, v_len: str, axis: str, z_top: str) -> Dict[str, str]:
+    return _frame(axis, "0", u_len, "0", v_len, "0", z_top)
+
+
+def _gen_column_bridge(rng: random.Random) -> Tuple[str, Dict[str, Dict[str, str]], Dict[str, Any], str]:
+    axis = rng.choice(("x", "y"))
+    n = rng.randint(2, 5)
+    ov = rng.choice(_half_steps(0.0, 2.5))
+    edge = rng.choice(_half_steps(2.0, 8.0))
+    U, V, vax = _uv(axis)
+    params = ["W", "D", "h1", "h2", "h3", "step", "clr"]
+
+    cfgs: List[Dict[str, float]] = []
+    for scale in _ASSEMBLY_SCALES:
+        step = _r2(rng.uniform(4.0, 12.0) * scale)  # >= 3.4 > max overhang 2.5, so the bridge stays inside
+        clr = _r2(rng.uniform(2.0, 10.0) * scale)
+        h1 = _r2(rng.uniform(4.0, 12.0) * scale)
+        h2 = _r2(rng.uniform(8.0, 24.0) * scale)
+        h3 = _r2(rng.uniform(4.0, 12.0) * scale)
+        u_len = _r2(2.0 * step + (n - 1) * clr + n * 8.0 + 6.0 + rng.uniform(0.0, 60.0) * scale)
+        v_len = _r2(2.0 * edge + 14.0 + rng.uniform(0.0, 50.0) * scale)
+        cfgs.append(
+            {
+                "W": u_len if axis == "x" else v_len,
+                "D": v_len if axis == "x" else u_len,
+                "h1": h1,
+                "h2": h2,
+                "h3": h3,
+                "step": step,
+                "clr": clr,
+            }
+        )
+
+    e = _c(edge)
+    clr_terms = _times(n - 1, "clr")
+    cw = f"({U} - 2 * step - {clr_terms}) / {n}"
+    cwp = f"({cw})"
+    gold: Dict[str, Dict[str, str]] = {"plinth": _frame(axis, "0", U, "0", V, "0", "h1")}
+    cols = [f"col_{i}" for i in range(1, n + 1)]
+    for i, name in enumerate(cols):  # i = 0 .. n-1
+        if i == 0:
+            u0 = "step"
+        else:
+            u0 = f"step + {_times(i, cwp)} + {_times(i, 'clr')}"
+        if i == n - 1:
+            u1 = f"{U} - step"
+        else:
+            u1 = f"step + {_times(i + 1, cwp)}" + (f" + {_times(i, 'clr')}" if i > 0 else "")
+        gold[name] = _frame(axis, u0, u1, e, f"{V} - {e}", "h1", "h1 + h2")
+    b_u0 = f"step - {_c(ov)}" if ov > 0 else "step"
+    b_u1 = f"{U} - step + {_c(ov)}" if ov > 0 else f"{U} - step"
+    gold["bridge"] = _frame(axis, b_u0, b_u1, e, f"{V} - {e}", "h1 + h2", "h1 + h2 + h3")
+
+    checks: List[Dict[str, Any]] = [
+        {"type": "dim", "axis": "z", "part": "plinth", "target": "h1", "tol": 0.01},
+        {"type": "coord", "axis": axis, "part": "col_1", "side": "min", "target": "step", "tol": 0.01},
+        {"type": "dim", "axis": "z", "part": "bridge", "target": "h3", "tol": 0.01},
+        {"type": "dim", "axis": axis, "part": "bridge", "target": f"{U} - 2 * step + {_c(2 * ov)}", "tol": 0.01},
+        {"type": "center", "axis": axis, "part": "bridge", "target": f"{U} / 2", "tol": 0.01},
+        {"type": "dim", "axis": vax, "part": "bridge", "target": f"{V} - {_c(2 * edge)}", "tol": 0.01},
+        {"type": "center", "axis": vax, "part": "bridge", "target": f"{V} / 2", "tol": 0.01},
+        {"type": "support", "part": "bridge", "on": list(cols)},
+    ]
+    for i, name in enumerate(cols):
+        checks.append({"type": "dim", "axis": axis, "part": name, "target": cw, "tol": 0.01})
+        checks.append({"type": "dim", "axis": "z", "part": name, "target": "h2", "tol": 0.01})
+        checks.append({"type": "coord", "axis": vax, "part": name, "side": "min", "target": e, "tol": 0.01})
+        checks.append({"type": "dim", "axis": vax, "part": name, "target": f"{V} - {_c(2 * edge)}", "tol": 0.01})
+        checks.append({"type": "support", "part": name, "on": ["plinth"]})
+        if i + 1 < n:
+            checks.append(
+                {"type": "gap", "axis": axis, "a": name, "b": cols[i + 1], "target": "clr", "tol": 0.01}
+            )
+
+    c0 = cfgs[0]
+    ax_u, ax_v = axis.upper(), vax.upper()
+    bridge_span = (
+        f"{ax_u} in [step - {_c(ov)}, {U} - step + {_c(ov)}]" if ov > 0 else f"{ax_u} in [step, {U} - step]"
+    )
+    prompt = (
+        f"Design a parametric, clash-free 3D AABB column-bridge assembly using the named slider parameters: "
+        f"{', '.join(params)}.\n"
+        f"Example nominal values: " + ", ".join(f"{p}={c0[p]}" for p in params) + " (mm).\n"
+        f"Fixed design constants (plain numbers, not sliders): {n} columns, bridge overhang {_c(ov)} mm, "
+        f"{ax_v}-edge inset {e} mm.\n"
+        f"Outer envelope: X in [0, W], Y in [0, D], Z in [0, h1 + h2 + h3].\n"
+        f"Required parts (each with x_min, x_max, y_min, y_max, z_min, z_max expressions):\n"
+        f"  1. `plinth`: [0, W] x [0, D] x [0, h1], resting on Z=0.\n"
+        f"  2. `{cols[0]}` ... `{cols[-1]}`: {n} columns of equal {ax_u}-width and height `h2`, resting flush on "
+        f"`plinth`, ordered by increasing {ax_u} from {ax_u} = step to {ax_u} = {U} - step, with an air channel of "
+        f"width `clr` between neighbouring columns; each spans {ax_v} in [{e}, {V} - {e}].\n"
+        f"  3. `bridge`: top plate of height `h3` resting flush on the columns, spanning {bridge_span} and "
+        f"{ax_v} in [{e}, {V} - {e}].\n"
+        f"Your parametric expressions will be verified across 3 distinct slider settings for 0 clashes, "
+        f"0 floating parts, exact clearances and dimensions, and containment. "
+        f"Output a JSON object mapping each part name to its six expressions inside <answer>...</answer>."
+    )
+    meta = {
+        "tier": "assembly",
+        "archetype": "column_bridge",
+        "params": params,
+        "slider_configs": cfgs,
+        "required_parts": list(gold.keys()),
+        "ground_parts": ["plinth"],
+        "outer_envelope": _env_box(U, V, axis, "h1 + h2 + h3"),
+        "checks": checks,
+        "structure": {"axis": axis, "n": n, "overhang": ov, "edge": edge},
+    }
+    return "column_bridge", gold, meta, prompt
+
+
+def _gen_enclosure_rails(rng: random.Random) -> Tuple[str, Dict[str, Dict[str, str]], Dict[str, Any], str]:
+    axis = rng.choice(("x", "y"))
+    n = rng.randint(2, 4)
+    sw = rng.choice(_half_steps(2.0, 6.0))
+    ins = rng.choice(_half_steps(0.0, 4.0))
+    U, V, vax = _uv(axis)
+    params = ["W", "D", "wall", "clr", "st_h", "pcb_h", "comp_h", "lid_h"]
+
+    cfgs: List[Dict[str, float]] = []
+    for scale in _ASSEMBLY_SCALES:
+        f_w = 1.0 if scale == 1.0 else (0.8 if scale < 1 else 1.2)
+        f_c = 1.0 if scale == 1.0 else (1.2 if scale < 1 else 0.8)
+        wall = _r2(rng.choice([2.0, 2.5, 3.0, 3.5]) * f_w)
+        clr = _r2(rng.choice([1.0, 1.5, 2.0, 2.5]) * f_c)
+        st_h = _r2(rng.uniform(4.0, 10.0) * scale)
+        pcb_h = _r2(rng.choice([1.2, 1.6, 2.0]) * (1.25 if scale > 1 else 1.0))
+        comp_h = _r2(rng.uniform(8.0, 20.0) * scale)
+        lid_h = _r2(rng.choice([2.0, 2.5, 3.0]) * (1.0 if scale == 1.0 else (0.9 if scale < 1 else 1.1)))
+        u_len = _r2(2.0 * wall + 2.0 * clr + n * (sw + 3.0) + 10.0 + rng.uniform(0.0, 60.0) * scale)
+        v_len = _r2(2.0 * wall + 2.0 * clr + 2.0 * ins + 16.0 + rng.uniform(0.0, 50.0) * scale)
+        cfgs.append(
+            {
+                "W": u_len if axis == "x" else v_len,
+                "D": v_len if axis == "x" else u_len,
+                "wall": wall,
+                "clr": clr,
+                "st_h": st_h,
+                "pcb_h": pcb_h,
+                "comp_h": comp_h,
+                "lid_h": lid_h,
+            }
+        )
+
+    wa, wb = ("wall_left", "wall_right") if axis == "x" else ("wall_front", "wall_back")
+    top = "wall + st_h + pcb_h + comp_h"
+    s = _c(sw)
+    span = f"{U} - 2 * wall - 2 * clr - {s}"
+    pitch = span if n == 2 else f"({span}) / {n - 1}"
+    pitchp = f"({pitch})"
+    v0 = f"wall + clr + {_c(ins)}" if ins > 0 else "wall + clr"
+    v1 = f"{V} - wall - clr - {_c(ins)}" if ins > 0 else f"{V} - wall - clr"
+
+    gold: Dict[str, Dict[str, str]] = {
+        "base": _frame(axis, "0", U, "0", V, "0", "wall"),
+        wa: _frame(axis, "0", "wall", "0", V, "wall", top),
+        wb: _frame(axis, f"{U} - wall", U, "0", V, "wall", top),
+    }
+    rails = [f"standoff_{j}" for j in range(1, n + 1)]
+    for j, name in enumerate(rails):  # j = 0 .. n-1
+        if j == n - 1:
+            u0, u1 = f"{U} - wall - clr - {s}", f"{U} - wall - clr"
+        elif j == 0:
+            u0, u1 = "wall + clr", f"wall + clr + {s}"
+        else:
+            u0 = f"wall + clr + {_times(j, pitchp)}"
+            u1 = f"wall + clr + {_times(j, pitchp)} + {s}"
+        gold[name] = _frame(axis, u0, u1, v0, v1, "wall", "wall + st_h")
+    gold["pcb"] = _frame(
+        axis, "wall + clr", f"{U} - wall - clr", "wall + clr", f"{V} - wall - clr", "wall + st_h", "wall + st_h + pcb_h"
+    )
+    gold["lid"] = _frame(axis, "0", U, "0", V, top, f"{top} + lid_h")
+
+    rail_v_dim = f"{V} - 2 * wall - 2 * clr" + (f" - {_c(2 * ins)}" if ins > 0 else "")
+    checks: List[Dict[str, Any]] = [
+        {"type": "gap", "axis": axis, "a": wa, "b": "pcb", "target": "clr", "tol": 0.01},
+        {"type": "gap", "axis": axis, "a": "pcb", "b": wb, "target": "clr", "tol": 0.01},
+        {"type": "gap", "axis": "z", "a": "pcb", "b": "lid", "target": "comp_h", "tol": 0.01},
+        {"type": "dim", "axis": "z", "part": "base", "target": "wall", "tol": 0.01},
+        {"type": "dim", "axis": "z", "part": "pcb", "target": "pcb_h", "tol": 0.01},
+        {"type": "dim", "axis": vax, "part": "pcb", "target": f"{V} - 2 * wall - 2 * clr", "tol": 0.01},
+        {"type": "center", "axis": vax, "part": "pcb", "target": f"{V} / 2", "tol": 0.01},
+        {"type": "dim", "axis": "z", "part": "lid", "target": "lid_h", "tol": 0.01},
+        {"type": "dim", "axis": axis, "part": wa, "target": "wall", "tol": 0.01},
+        {"type": "dim", "axis": axis, "part": wb, "target": "wall", "tol": 0.01},
+        {"type": "support", "part": "pcb", "on": list(rails)},
+        {"type": "support", "part": "lid", "on": [wa, wb]},
+    ]
+    for j, name in enumerate(rails):
+        center = f"wall + clr + {_c(sw / 2.0)}" + (f" + {_times(j, pitchp)}" if j > 0 else "")
+        checks.append({"type": "dim", "axis": axis, "part": name, "target": s, "tol": 0.01})
+        checks.append({"type": "dim", "axis": "z", "part": name, "target": "st_h", "tol": 0.01})
+        checks.append({"type": "center", "axis": axis, "part": name, "target": center, "tol": 0.01})
+        checks.append({"type": "dim", "axis": vax, "part": name, "target": rail_v_dim, "tol": 0.01})
+        checks.append({"type": "center", "axis": vax, "part": name, "target": f"{V} / 2", "tol": 0.01})
+        checks.append({"type": "support", "part": name, "on": ["base"]})
+
+    c0 = cfgs[0]
+    ax_u, ax_v = axis.upper(), vax.upper()
+    prompt = (
+        f"Design a parametric, clash-free 3D AABB electronics enclosure assembly using the named slider "
+        f"parameters: {', '.join(params)}.\n"
+        f"Example nominal values: " + ", ".join(f"{p}={c0[p]}" for p in params) + " (mm).\n"
+        f"Fixed design constants (plain numbers, not sliders): {n} standoff rails, rail {ax_u}-width {s} mm, "
+        f"rail {ax_v}-inset {_c(ins)} mm from the PCB edges.\n"
+        f"Outer envelope: X in [0, W], Y in [0, D], Z in [0, {top} + lid_h].\n"
+        f"Required parts (each with x_min, x_max, y_min, y_max, z_min, z_max expressions):\n"
+        f"  1. `base`: full footprint [0, W] x [0, D], thickness `wall`, resting on Z=0.\n"
+        f"  2. `{wa}` & `{wb}`: side walls of {ax_u}-thickness `wall` at {ax_u} = 0 and {ax_u} = {U}, spanning "
+        f"the full {ax_v} range, resting flush on `base` and rising to Z = {top}.\n"
+        f"  3. `pcb`: thickness `pcb_h`, inset by `wall + clr` from all four outer X/Y boundaries (so its "
+        f"{ax_u}-clearance to each side wall is exactly `clr`), resting flush on the standoff rails.\n"
+        f"  4. `{rails[0]}` ... `{rails[-1]}`: {n} rails of {ax_u}-width {s}, height `st_h`, resting flush on "
+        f"`base`, evenly spaced in {ax_u} under `pcb` with the first flush with the PCB's low {ax_u} edge and the "
+        f"last flush with its high {ax_u} edge, each spanning {ax_v} in [{v0}, {v1}].\n"
+        f"  5. `lid`: full footprint [0, W] x [0, D], thickness `lid_h`, resting flush on both side walls with "
+        f"exact vertical headroom `comp_h` above `pcb`.\n"
+        f"Your parametric expressions will be verified across 3 distinct slider settings for 0 clashes, "
+        f"0 floating parts, exact clearances and dimensions, and containment. "
+        f"Output a JSON object mapping each part name to its six expressions inside <answer>...</answer>."
+    )
+    meta = {
+        "tier": "assembly",
+        "archetype": "enclosure_rails",
+        "params": params,
+        "slider_configs": cfgs,
+        "required_parts": list(gold.keys()),
+        "ground_parts": ["base"],
+        "outer_envelope": _env_box(U, V, axis, f"{top} + lid_h"),
+        "checks": checks,
+        "structure": {"axis": axis, "n": n, "rail_width": sw, "rail_inset": ins},
+    }
+    return "enclosure_rails", gold, meta, prompt
+
+
+def _gen_shaft_mount(rng: random.Random) -> Tuple[str, Dict[str, Dict[str, str]], Dict[str, Any], str]:
+    axis = rng.choice(("x", "y"))
+    k = rng.randint(1, 3)
+    br_t = rng.choice(_half_steps(4.0, 8.0))
+    m = rng.choice(_half_steps(3.0, 9.0))
+    U, V, vax = _uv(axis)
+    params = ["W", "D", "plate_h", "br_h", "clr", "shaft_d"]
+
+    cfgs: List[Dict[str, float]] = []
+    for scale in _ASSEMBLY_SCALES:
+        f_c = 1.0 if scale == 1.0 else (1.2 if scale < 1 else 0.8)
+        plate_h = _r2(rng.choice([4.0, 5.0, 6.0, 8.0]) * scale)
+        shaft_d = _r2(rng.uniform(6.0, 14.0) * scale)
+        br_h = _r2(shaft_d + rng.uniform(8.0, 20.0) * scale)
+        clr = _r2(rng.choice([1.0, 1.5, 2.0, 2.5, 3.0]) * f_c)
+        u_len = _r2(2.0 * (m + br_t + clr) + 20.0 + rng.uniform(0.0, 60.0) * scale)
+        v_len = _r2(2.0 * m + k * (shaft_d + 6.0) + 10.0 + rng.uniform(0.0, 40.0) * scale)
+        cfgs.append(
+            {
+                "W": u_len if axis == "x" else v_len,
+                "D": v_len if axis == "x" else u_len,
+                "plate_h": plate_h,
+                "br_h": br_h,
+                "clr": clr,
+                "shaft_d": shaft_d,
+            }
+        )
+
+    ba, bb = ("bracket_left", "bracket_right") if axis == "x" else ("bracket_front", "bracket_back")
+    mb = _c(m + br_t)
+    gold: Dict[str, Dict[str, str]] = {
+        "base_plate": _frame(axis, "0", U, "0", V, "0", "plate_h"),
+        ba: _frame(axis, _c(m), mb, _c(m), f"{V} - {_c(m)}", "plate_h", "plate_h + br_h"),
+        bb: _frame(axis, f"{U} - {mb}", f"{U} - {_c(m)}", _c(m), f"{V} - {_c(m)}", "plate_h", "plate_h + br_h"),
+    }
+    shafts = ["shaft"] if k == 1 else [f"shaft_{j}" for j in range(1, k + 1)]
+    peds = ["pedestal"] if k == 1 else [f"pedestal_{j}" for j in range(1, k + 1)]
+    centers: List[str] = []
+    for j in range(k):
+        if k == 1:
+            c = f"{V} / 2"
+        else:
+            c = f"{_c(m)} + {_times(2 * j + 1, f'({V} - {_c(2 * m)})')} / {2 * k}"
+        centers.append(c)
+        su0, su1 = f"{mb} + clr", f"{U} - {mb} - clr"
+        gold[peds[j]] = _frame(
+            axis, su0, su1, f"{c} - shaft_d / 2", f"{c} + shaft_d / 2", "plate_h", "plate_h + (br_h - shaft_d) / 2"
+        )
+        gold[shafts[j]] = _frame(
+            axis,
+            su0,
+            su1,
+            f"{c} - shaft_d / 2",
+            f"{c} + shaft_d / 2",
+            "plate_h + (br_h - shaft_d) / 2",
+            "plate_h + (br_h + shaft_d) / 2",
+        )
+
+    checks: List[Dict[str, Any]] = [
+        {"type": "coord", "axis": axis, "part": ba, "side": "min", "target": _c(m), "tol": 0.01},
+        {"type": "coord", "axis": axis, "part": bb, "side": "max", "target": f"{U} - {_c(m)}", "tol": 0.01},
+        {"type": "dim", "axis": axis, "part": ba, "target": _c(br_t), "tol": 0.01},
+        {"type": "dim", "axis": axis, "part": bb, "target": _c(br_t), "tol": 0.01},
+        {"type": "dim", "axis": vax, "part": ba, "target": f"{V} - {_c(2 * m)}", "tol": 0.01},
+        {"type": "dim", "axis": vax, "part": bb, "target": f"{V} - {_c(2 * m)}", "tol": 0.01},
+        {"type": "dim", "axis": "z", "part": ba, "target": "br_h", "tol": 0.01},
+        {"type": "dim", "axis": "z", "part": bb, "target": "br_h", "tol": 0.01},
+        {"type": "dim", "axis": "z", "part": "base_plate", "target": "plate_h", "tol": 0.01},
+        {"type": "support", "part": ba, "on": ["base_plate"]},
+        {"type": "support", "part": bb, "on": ["base_plate"]},
+    ]
+    for j in range(k):
+        sh, pd, c = shafts[j], peds[j], centers[j]
+        checks += [
+            {"type": "gap", "axis": axis, "a": ba, "b": sh, "target": "clr", "tol": 0.01},
+            {"type": "gap", "axis": axis, "a": sh, "b": bb, "target": "clr", "tol": 0.01},
+            {"type": "dim", "axis": vax, "part": sh, "target": "shaft_d", "tol": 0.01},
+            {"type": "dim", "axis": "z", "part": sh, "target": "shaft_d", "tol": 0.01},
+            {"type": "center", "axis": vax, "part": sh, "target": c, "tol": 0.01},
+            {"type": "center", "axis": "z", "part": sh, "target": "plate_h + br_h / 2", "tol": 0.01},
+            {"type": "dim", "axis": vax, "part": pd, "target": "shaft_d", "tol": 0.01},
+            {"type": "center", "axis": vax, "part": pd, "target": c, "tol": 0.01},
+            {"type": "support", "part": sh, "on": [pd]},
+            {"type": "support", "part": pd, "on": ["base_plate"]},
+        ]
+
+    c0 = cfgs[0]
+    ax_u, ax_v = axis.upper(), vax.upper()
+    if k == 1:
+        layout = f"one shaft `shaft` on one pedestal `pedestal`, centered at {ax_v} = {V} / 2"
+    else:
+        layout = (
+            f"{k} shafts `{shafts[0]}` ... `{shafts[-1]}`, each on its own pedestal `{peds[0]}` ... `{peds[-1]}`, "
+            f"with centers at {ax_v} = {_c(m)} + (2j - 1) * ({V} - {_c(2 * m)}) / {2 * k} for j = 1..{k} "
+            f"(equal slots between the bracket insets)"
+        )
+    prompt = (
+        f"Design a parametric, clash-free 3D AABB mounting plate + twin bracket + shaft assembly using the named "
+        f"slider parameters: {', '.join(params)}.\n"
+        f"Example nominal values: " + ", ".join(f"{p}={c0[p]}" for p in params) + " (mm).\n"
+        f"Fixed design constants (plain numbers, not sliders): bracket thickness {_c(br_t)} mm, bracket inset "
+        f"{_c(m)} mm, {k} shaft(s).\n"
+        f"Outer envelope: X in [0, W], Y in [0, D], Z in [0, plate_h + br_h].\n"
+        f"Required parts (each with x_min, x_max, y_min, y_max, z_min, z_max expressions):\n"
+        f"  1. `base_plate`: [0, W] x [0, D] x [0, plate_h], resting on Z=0.\n"
+        f"  2. `{ba}` & `{bb}`: {ax_u}-thickness {_c(br_t)}, height `br_h`, resting flush on `base_plate`, inset "
+        f"{_c(m)} from the {ax_u} edges ({ba} at the low {ax_u} end) and spanning {ax_v} in [{_c(m)}, "
+        f"{V} - {_c(m)}].\n"
+        f"  3. Shafts and pedestals: {layout}. Each shaft has a square cross-section `shaft_d` x `shaft_d` in "
+        f"{ax_v}Z, its Z center at plate_h + br_h / 2, and spans {ax_u} between the brackets with axial clearance "
+        f"`clr` to both. Each pedestal has the same {ax_u} span and {ax_v} span as its shaft and rests flush on "
+        f"`base_plate` up to the bottom of its shaft, which rests flush on it.\n"
+        f"Your parametric expressions will be verified across 3 distinct slider settings for 0 clashes, "
+        f"0 floating parts, exact clearances and dimensions, and containment. "
+        f"Output a JSON object mapping each part name to its six expressions inside <answer>...</answer>."
+    )
+    meta = {
+        "tier": "assembly",
+        "archetype": "shaft_mount",
+        "params": params,
+        "slider_configs": cfgs,
+        "required_parts": list(gold.keys()),
+        "ground_parts": ["base_plate"],
+        "outer_envelope": _env_box(U, V, axis, "plate_h + br_h"),
+        "checks": checks,
+        "structure": {"axis": axis, "k": k, "bracket_t": br_t, "inset": m},
+    }
+    return "shaft_mount", gold, meta, prompt
+
+
+def canonical_gold_json(gold: Mapping[str, Any]) -> str:
+    """Canonical, order-independent JSON of an assembly gold answer (used as signature and for overlap tests)."""
+    return json.dumps(gold, sort_keys=True, separators=(",", ":"))
 
 
 def _gen_assembly_candidate(
     rng: random.Random,
 ) -> Tuple[str, str, str, Dict[str, Dict[str, str]], Dict[str, Any]]:
-    archetype = rng.choice(
-        [
-            "electronics_enclosure",
-            "bracket_shaft_mount",
-            "stepped_riser_stack",
-        ]
-    )
-
-    if archetype == "electronics_enclosure":
-        params = ["W", "D", "wall", "clr", "st_h", "pcb_h", "comp_h", "lid_h"]
-        # Generate 3 strictly distinct, geometrically valid slider configs
-        cfgs: List[Dict[str, float]] = []
-        for scale in (1.0, 0.85, 1.25):
-            wall = _r2(rng.choice([2.0, 2.5, 3.0, 3.5]) * (1.0 if scale == 1.0 else (0.8 if scale < 1 else 1.2)))
-            clr = _r2(rng.choice([1.0, 1.5, 2.0, 2.5]) * (1.0 if scale == 1.0 else (1.2 if scale < 1 else 0.8)))
-            st_h = _r2(rng.uniform(4.0, 10.0) * scale)
-            pcb_h = _r2(rng.choice([1.2, 1.6, 2.0]) * (1.0 if scale == 1.0 else (1.0 if scale < 1 else 1.25)))
-            comp_h = _r2(rng.uniform(8.0, 20.0) * scale)
-            lid_h = _r2(rng.choice([2.0, 2.5, 3.0]) * (1.0 if scale == 1.0 else (0.9 if scale < 1 else 1.1)))
-            min_w = 4.0 * wall + 2.0 * clr + 20.0
-            W = _r2(rng.uniform(min_w, min_w + 60.0) * scale)
-            min_d = 2.0 * wall + 2.0 * clr + 20.0
-            D = _r2(rng.uniform(min_d, min_d + 50.0) * scale)
-            cfgs.append(
-                {
-                    "W": W,
-                    "D": D,
-                    "wall": wall,
-                    "clr": clr,
-                    "st_h": st_h,
-                    "pcb_h": pcb_h,
-                    "comp_h": comp_h,
-                    "lid_h": lid_h,
-                }
-            )
-
-        gold: Dict[str, Dict[str, str]] = {
-            "base": {
-                "x_min": "0",
-                "x_max": "W",
-                "y_min": "0",
-                "y_max": "D",
-                "z_min": "0",
-                "z_max": "wall",
-            },
-            "wall_left": {
-                "x_min": "0",
-                "x_max": "wall",
-                "y_min": "0",
-                "y_max": "D",
-                "z_min": "wall",
-                "z_max": "wall + st_h + pcb_h + comp_h",
-            },
-            "wall_right": {
-                "x_min": "W - wall",
-                "x_max": "W",
-                "y_min": "0",
-                "y_max": "D",
-                "z_min": "wall",
-                "z_max": "wall + st_h + pcb_h + comp_h",
-            },
-            "standoff_l": {
-                "x_min": "wall + clr",
-                "x_max": "2 * wall + clr",
-                "y_min": "wall + clr",
-                "y_max": "D - wall - clr",
-                "z_min": "wall",
-                "z_max": "wall + st_h",
-            },
-            "standoff_r": {
-                "x_min": "W - 2 * wall - clr",
-                "x_max": "W - wall - clr",
-                "y_min": "wall + clr",
-                "y_max": "D - wall - clr",
-                "z_min": "wall",
-                "z_max": "wall + st_h",
-            },
-            "pcb": {
-                "x_min": "wall + clr",
-                "x_max": "W - wall - clr",
-                "y_min": "wall + clr",
-                "y_max": "D - wall - clr",
-                "z_min": "wall + st_h",
-                "z_max": "wall + st_h + pcb_h",
-            },
-            "lid": {
-                "x_min": "0",
-                "x_max": "W",
-                "y_min": "0",
-                "y_max": "D",
-                "z_min": "wall + st_h + pcb_h + comp_h",
-                "z_max": "wall + st_h + pcb_h + comp_h + lid_h",
-            },
-        }
-        outer_envelope = {
-            "x_min": "0",
-            "x_max": "W",
-            "y_min": "0",
-            "y_max": "D",
-            "z_min": "0",
-            "z_max": "wall + st_h + pcb_h + comp_h + lid_h",
-        }
-        checks = [
-            {"type": "gap", "axis": "x", "a": "wall_left", "b": "pcb", "target": "clr", "tol": 0.01},
-            {"type": "gap", "axis": "x", "a": "pcb", "b": "wall_right", "target": "clr", "tol": 0.01},
-            {"type": "gap", "axis": "z", "a": "pcb", "b": "lid", "target": "comp_h", "tol": 0.01},
-            {"type": "dim", "axis": "z", "part": "base", "target": "wall", "tol": 0.01},
-            {"type": "dim", "axis": "z", "part": "pcb", "target": "pcb_h", "tol": 0.01},
-            {"type": "dim", "axis": "z", "part": "lid", "target": "lid_h", "tol": 0.01},
-            {"type": "dim", "axis": "x", "part": "wall_left", "target": "wall", "tol": 0.01},
-            {"type": "dim", "axis": "x", "part": "wall_right", "target": "wall", "tol": 0.01},
-            {"type": "support", "part": "pcb", "on": ["standoff_l", "standoff_r"]},
-            {"type": "support", "part": "lid", "on": ["wall_left", "wall_right"]},
-        ]
-        c0 = cfgs[0]
-        sig = f"{archetype}:{c0['W']}:{c0['D']}:{c0['wall']}:{c0['clr']}:{c0['st_h']}:{c0['pcb_h']}:{c0['comp_h']}:{c0['lid_h']}"
-        prompt = (
-            f"Design a parametric, clash-free 3D AABB electronics enclosure assembly using the "
-            f"named slider parameters: {', '.join(params)}.\n"
-            f"Example nominal values: W={c0['W']}, D={c0['D']}, wall={c0['wall']}, clr={c0['clr']}, "
-            f"st_h={c0['st_h']}, pcb_h={c0['pcb_h']}, comp_h={c0['comp_h']}, lid_h={c0['lid_h']} (mm).\n"
-            f"Outer envelope: X in [0, W], Y in [0, D], Z in [0, wall + st_h + pcb_h + comp_h + lid_h].\n"
-            f"Required parts (each with x_min, x_max, y_min, y_max, z_min, z_max expressions):\n"
-            f"  1. `base`: full footprint [0, W] x [0, D], thickness `wall`, resting on Z=0.\n"
-            f"  2. `wall_left` & `wall_right`: side walls of X-thickness `wall` spanning full depth D, "
-            f"resting flush on `base` and rising to support `lid`.\n"
-            f"  3. `standoff_l` & `standoff_r`: two rail standoffs of X-thickness `wall` and height `st_h`, "
-            f"resting flush on `base` under the left/right edges of `pcb` (inset by `wall + clr` in X and Y).\n"
-            f"  4. `pcb`: thickness `pcb_h`, inset by `wall + clr` from all four outer X/Y boundaries "
-            f"(so X-clearance to `wall_left` and `wall_right` is exactly `clr`), resting flush on the standoffs.\n"
-            f"  5. `lid`: full footprint [0, W] x [0, D], thickness `lid_h`, resting flush on the side walls "
-            f"with exact vertical headroom `comp_h` above `pcb`.\n"
-            f"Your parametric expressions will be verified across 3 distinct slider settings for 0 clashes, "
-            f"0 floating parts, exact clearances, and containment. Output a JSON object inside <answer>...</answer>."
-        )
-        meta = {
-            "tier": "assembly",
-            "archetype": archetype,
-            "params": params,
-            "slider_configs": cfgs,
-            "required_parts": list(gold.keys()),
-            "ground_parts": ["base"],
-            "outer_envelope": outer_envelope,
-            "checks": checks,
-        }
-        return archetype, sig, prompt, gold, meta
-
-    if archetype == "bracket_shaft_mount":
-        params = ["L", "W", "plate_h", "br_t", "br_h", "clr", "shaft_d", "margin"]
-        cfgs = []
-        for scale in (1.0, 0.85, 1.2):
-            plate_h = _r2(rng.choice([4.0, 5.0, 6.0, 8.0]) * scale)
-            br_t = _r2(rng.choice([4.0, 5.0, 6.0, 8.0]) * scale)
-            shaft_d = _r2(rng.uniform(8.0, 18.0) * scale)
-            br_h = _r2(shaft_d + rng.uniform(10.0, 24.0) * scale)
-            clr = _r2(rng.choice([1.0, 1.5, 2.0, 2.5, 3.0]) * (1.0 if scale == 1.0 else (1.2 if scale < 1 else 0.8)))
-            margin = _r2(rng.uniform(4.0, 10.0) * scale)
-            min_L = 2.0 * (margin + br_t + clr) + 20.0
-            L = _r2(rng.uniform(min_L, min_L + 60.0) * scale)
-            min_W = max(2.0 * margin + 15.0, shaft_d + 2.0 * margin + 10.0)
-            W = _r2(rng.uniform(min_W, min_W + 40.0) * scale)
-            cfgs.append(
-                {
-                    "L": L,
-                    "W": W,
-                    "plate_h": plate_h,
-                    "br_t": br_t,
-                    "br_h": br_h,
-                    "clr": clr,
-                    "shaft_d": shaft_d,
-                    "margin": margin,
-                }
-            )
-
-        gold = {
-            "base_plate": {
-                "x_min": "0",
-                "x_max": "L",
-                "y_min": "0",
-                "y_max": "W",
-                "z_min": "0",
-                "z_max": "plate_h",
-            },
-            "bracket_l": {
-                "x_min": "margin",
-                "x_max": "margin + br_t",
-                "y_min": "margin",
-                "y_max": "W - margin",
-                "z_min": "plate_h",
-                "z_max": "plate_h + br_h",
-            },
-            "bracket_r": {
-                "x_min": "L - margin - br_t",
-                "x_max": "L - margin",
-                "y_min": "margin",
-                "y_max": "W - margin",
-                "z_min": "plate_h",
-                "z_max": "plate_h + br_h",
-            },
-            "pedestal": {
-                "x_min": "margin + br_t + clr",
-                "x_max": "L - margin - br_t - clr",
-                "y_min": "(W - shaft_d) / 2",
-                "y_max": "(W + shaft_d) / 2",
-                "z_min": "plate_h",
-                "z_max": "plate_h + (br_h - shaft_d) / 2",
-            },
-            "shaft": {
-                "x_min": "margin + br_t + clr",
-                "x_max": "L - margin - br_t - clr",
-                "y_min": "(W - shaft_d) / 2",
-                "y_max": "(W + shaft_d) / 2",
-                "z_min": "plate_h + (br_h - shaft_d) / 2",
-                "z_max": "plate_h + (br_h + shaft_d) / 2",
-            },
-        }
-        outer_envelope = {
-            "x_min": "0",
-            "x_max": "L",
-            "y_min": "0",
-            "y_max": "W",
-            "z_min": "0",
-            "z_max": "plate_h + br_h",
-        }
-        checks = [
-            {"type": "gap", "axis": "x", "a": "bracket_l", "b": "shaft", "target": "clr", "tol": 0.01},
-            {"type": "gap", "axis": "x", "a": "shaft", "b": "bracket_r", "target": "clr", "tol": 0.01},
-            {"type": "dim", "axis": "y", "part": "shaft", "target": "shaft_d", "tol": 0.01},
-            {"type": "dim", "axis": "z", "part": "shaft", "target": "shaft_d", "tol": 0.01},
-            {"type": "center", "axis": "y", "part": "shaft", "target": "W / 2", "tol": 0.01},
-            {"type": "center", "axis": "z", "part": "shaft", "target": "plate_h + br_h / 2", "tol": 0.01},
-            {"type": "support", "part": "shaft", "on": ["pedestal"]},
-        ]
-        c0 = cfgs[0]
-        sig = f"{archetype}:{c0['L']}:{c0['W']}:{c0['plate_h']}:{c0['br_t']}:{c0['br_h']}:{c0['clr']}:{c0['shaft_d']}:{c0['margin']}"
-        prompt = (
-            f"Design a parametric, clash-free 3D AABB mounting plate + twin bracket + shaft assembly "
-            f"using the named slider parameters: {', '.join(params)}.\n"
-            f"Example nominal values: L={c0['L']}, W={c0['W']}, plate_h={c0['plate_h']}, br_t={c0['br_t']}, "
-            f"br_h={c0['br_h']}, clr={c0['clr']}, shaft_d={c0['shaft_d']}, margin={c0['margin']} (mm).\n"
-            f"Outer envelope: X in [0, L], Y in [0, W], Z in [0, plate_h + br_h].\n"
-            f"Required parts (each with x_min, x_max, y_min, y_max, z_min, z_max expressions):\n"
-            f"  1. `base_plate`: [0, L] x [0, W] x [0, plate_h], resting on Z=0.\n"
-            f"  2. `bracket_l` & `bracket_r`: thickness `br_t`, height `br_h`, inset by `margin` from "
-            f"the X and Y edges of `base_plate`, resting flush on `base_plate`.\n"
-            f"  3. `pedestal`: centered in Y with width `shaft_d`, spanning X between the two brackets "
-            f"with axial clearance `clr` on each side, resting flush on `base_plate` up to the bottom of `shaft`.\n"
-            f"  4. `shaft`: square AABB cross-section `shaft_d` x `shaft_d` in YZ, centered at Y=W/2 and "
-            f"Z=plate_h + br_h/2, with axial clearance `clr` to both `bracket_l` and `bracket_r`, "
-            f"resting flush on `pedestal`.\n"
-            f"Your parametric expressions will be verified across 3 distinct slider settings. "
-            f"Output a JSON object inside <answer>...</answer>."
-        )
-        meta = {
-            "tier": "assembly",
-            "archetype": archetype,
-            "params": params,
-            "slider_configs": cfgs,
-            "required_parts": list(gold.keys()),
-            "ground_parts": ["base_plate"],
-            "outer_envelope": outer_envelope,
-            "checks": checks,
-        }
-        return archetype, sig, prompt, gold, meta
-
-    # stepped_riser_stack
-    params = ["W", "D", "h1", "h2", "h3", "step_x", "step_y", "clr"]
-    cfgs = []
-    for scale in (1.0, 0.85, 1.2):
-        step_x = _r2(rng.uniform(4.0, 12.0) * scale)
-        step_y = _r2(rng.uniform(4.0, 12.0) * scale)
-        clr = _r2(rng.uniform(4.0, 14.0) * scale)
-        h1 = _r2(rng.uniform(4.0, 12.0) * scale)
-        h2 = _r2(rng.uniform(8.0, 24.0) * scale)
-        h3 = _r2(rng.uniform(4.0, 12.0) * scale)
-        min_W = 2.0 * step_x + clr + 20.0
-        W = _r2(rng.uniform(min_W, min_W + 60.0) * scale)
-        min_D = 2.0 * step_y + 18.0
-        D = _r2(rng.uniform(min_D, min_D + 50.0) * scale)
-        cfgs.append(
-            {
-                "W": W,
-                "D": D,
-                "h1": h1,
-                "h2": h2,
-                "h3": h3,
-                "step_x": step_x,
-                "step_y": step_y,
-                "clr": clr,
-            }
-        )
-
-    gold = {
-        "plinth": {
-            "x_min": "0",
-            "x_max": "W",
-            "y_min": "0",
-            "y_max": "D",
-            "z_min": "0",
-            "z_max": "h1",
-        },
-        "riser_a": {
-            "x_min": "step_x",
-            "x_max": "(W - clr) / 2",
-            "y_min": "step_y",
-            "y_max": "D - step_y",
-            "z_min": "h1",
-            "z_max": "h1 + h2",
-        },
-        "riser_b": {
-            "x_min": "(W + clr) / 2",
-            "x_max": "W - step_x",
-            "y_min": "step_y",
-            "y_max": "D - step_y",
-            "z_min": "h1",
-            "z_max": "h1 + h2",
-        },
-        "bridge": {
-            "x_min": "step_x",
-            "x_max": "W - step_x",
-            "y_min": "step_y",
-            "y_max": "D - step_y",
-            "z_min": "h1 + h2",
-            "z_max": "h1 + h2 + h3",
-        },
-    }
-    outer_envelope = {
-        "x_min": "0",
-        "x_max": "W",
-        "y_min": "0",
-        "y_max": "D",
-        "z_min": "0",
-        "z_max": "h1 + h2 + h3",
-    }
-    checks = [
-        {"type": "gap", "axis": "x", "a": "riser_a", "b": "riser_b", "target": "clr", "tol": 0.01},
-        {"type": "dim", "axis": "z", "part": "plinth", "target": "h1", "tol": 0.01},
-        {"type": "dim", "axis": "z", "part": "riser_a", "target": "h2", "tol": 0.01},
-        {"type": "dim", "axis": "z", "part": "riser_b", "target": "h2", "tol": 0.01},
-        {"type": "dim", "axis": "z", "part": "bridge", "target": "h3", "tol": 0.01},
-        {"type": "support", "part": "bridge", "on": ["riser_a", "riser_b"]},
-    ]
-    c0 = cfgs[0]
-    sig = f"{archetype}:{c0['W']}:{c0['D']}:{c0['h1']}:{c0['h2']}:{c0['h3']}:{c0['step_x']}:{c0['step_y']}:{c0['clr']}"
-    prompt = (
-        f"Design a parametric, clash-free 3D AABB stepped riser bridge assembly using the "
-        f"named slider parameters: {', '.join(params)}.\n"
-        f"Example nominal values: W={c0['W']}, D={c0['D']}, h1={c0['h1']}, h2={c0['h2']}, "
-        f"h3={c0['h3']}, step_x={c0['step_x']}, step_y={c0['step_y']}, clr={c0['clr']} (mm).\n"
-        f"Outer envelope: X in [0, W], Y in [0, D], Z in [0, h1 + h2 + h3].\n"
-        f"Required parts (each with x_min, x_max, y_min, y_max, z_min, z_max expressions):\n"
-        f"  1. `plinth`: [0, W] x [0, D] x [0, h1], resting on Z=0.\n"
-        f"  2. `riser_a` & `riser_b`: symmetric left and right risers of height `h2`, inset by "
-        f"`step_x` in X and `step_y` in Y, separated by a centered air channel of width `clr` "
-        f"along X, both resting flush on `plinth`.\n"
-        f"  3. `bridge`: top plate of height `h3` spanning X in [step_x, W - step_x] and "
-        f"Y in [step_y, D - step_y], resting flush on top of both `riser_a` and `riser_b`.\n"
-        f"Your parametric expressions will be verified across 3 distinct slider settings. "
-        f"Output a JSON object inside <answer>...</answer>."
-    )
-    meta = {
-        "tier": "assembly",
-        "archetype": archetype,
-        "params": params,
-        "slider_configs": cfgs,
-        "required_parts": list(gold.keys()),
-        "ground_parts": ["plinth"],
-        "outer_envelope": outer_envelope,
-        "checks": checks,
-    }
-    return archetype, sig, prompt, gold, meta
+    archetype = rng.choice(_ASSEMBLY_ARCHETYPES)
+    gen = {
+        "column_bridge": _gen_column_bridge,
+        "enclosure_rails": _gen_enclosure_rails,
+        "shaft_mount": _gen_shaft_mount,
+    }[archetype]
+    subtype, gold, meta, prompt = gen(rng)
+    # The signature is the gold itself: the CRC32 split bucket then keeps every gold in exactly one split.
+    sig = f"{subtype}|{canonical_gold_json(gold)}"
+    return subtype, sig, prompt, gold, meta
 
 
 # =============================================================================
@@ -809,7 +868,7 @@ def generate_tier(
     split: str,
     count: int,
     seed_offset: int = 0,
-) -> List[CADProblem]:
+) -> List[GeoProblem]:
     """Deterministically generate `count` unique problems for `(tier, split)`."""
     if tier not in TIERS:
         raise ValueError(f"Unknown tier: {tier!r}. Expected one of {TIERS}.")
@@ -817,7 +876,7 @@ def generate_tier(
         raise ValueError(f"Unknown split: {split!r}. Expected one of {SPLITS}.")
 
     rng = random.Random(SPLIT_SEEDS[split] + TIER_OFFSETS[tier] + seed_offset)
-    problems: List[CADProblem] = []
+    problems: List[GeoProblem] = []
     seen_sigs = set()
 
     gen_fn = {
@@ -845,7 +904,7 @@ def generate_tier(
             ref_sol = f"<answer>\n{json.dumps(gold, indent=2)}\n</answer>"
 
         problems.append(
-            CADProblem(
+            GeoProblem(
                 id=f"{split}_{tier}_{len(problems):04d}",
                 split=split,
                 tier=tier,
@@ -864,22 +923,23 @@ def generate_benchmark(
     split: str,
     per_tier: int = 100,
     tiers: Sequence[str] = TIERS,
-) -> List[CADProblem]:
-    out: List[CADProblem] = []
+) -> List[GeoProblem]:
+    out: List[GeoProblem] = []
     for t in tiers:
         out.extend(generate_tier(t, split=split, count=per_tier))
     return out
 
 
 def assert_no_split_overlap(
-    train: Sequence[CADProblem],
-    val: Sequence[CADProblem],
-    test: Sequence[CADProblem],
+    train: Sequence[GeoProblem],
+    val: Sequence[GeoProblem],
+    test: Sequence[GeoProblem],
 ) -> None:
-    """Assert strictly zero prompt or canonical-signature overlap across train/val/test."""
+    """Assert strictly zero prompt, canonical-signature, or assembly-gold overlap across train/val/test."""
     splits = {"train": train, "val": val, "test": test}
     prompt_sets = {k: {p.prompt.strip() for p in v} for k, v in splits.items()}
     sig_sets = {k: {p.signature for p in v if p.signature} for k, v in splits.items()}
+    gold_sets = {k: {canonical_gold_json(p.gold_answer) for p in v if p.tier == "assembly"} for k, v in splits.items()}
 
     for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
         p_inter = prompt_sets[a] & prompt_sets[b]
@@ -888,6 +948,9 @@ def assert_no_split_overlap(
         s_inter = sig_sets[a] & sig_sets[b]
         if s_inter:
             raise AssertionError(f"Signature overlap between {a} and {b}: {len(s_inter)} items.")
+        g_inter = gold_sets[a] & gold_sets[b]
+        if g_inter:
+            raise AssertionError(f"Assembly gold overlap between {a} and {b}: {len(g_inter)} items.")
 
 
 # =============================================================================
@@ -895,53 +958,83 @@ def assert_no_split_overlap(
 # =============================================================================
 
 
-def _extract_numeric_prediction(text: str) -> Optional[float]:
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+_ANSWER_OPEN_RE = re.compile(r"<answer>", re.IGNORECASE)
+_UNIT_SUFFIX_RE = re.compile(r"^\s*(?:mm|millimet(?:er|re)s?|deg(?:rees?)?|°)?\s*\.?\s*$", re.IGNORECASE)
+
+
+def final_answer_region(text: str) -> Optional[str]:
+    """The part of a completion after its thinking, where the graded answer must live.
+
+    - With a closed `</think>`: everything after the LAST `</think>`.
+    - With an unclosed `<think>`: None (the model never left its thinking, so it gave no answer).
+    - With no think tags at all: the whole text.
+    """
     if not text or not isinstance(text, str):
         return None
-    m = _ANSWER_TAG_RE.search(text)
-    candidate = m.group(1) if m else None
-    if candidate is None:
-        bm = _BOXED_RE.findall(text)
-        if bm:
-            candidate = bm[-1]
-    if candidate is None:
-        candidate = text.strip().splitlines()[-1] if text.strip() else ""
+    if _THINK_CLOSE in text:
+        return text.rsplit(_THINK_CLOSE, 1)[1]
+    if _THINK_OPEN in text:
+        return None
+    return text
+
+
+def extract_answer_block(text: str) -> Optional[str]:
+    """Inner text of the single well-formed `<answer>...</answer>` after the thinking, else None.
+
+    No fallbacks: zero or several answer tags after the thinking, or an unclosed tag, give None.
+    """
+    region = final_answer_region(text)
+    if region is None:
+        return None
+    if len(_ANSWER_OPEN_RE.findall(region)) != 1:
+        return None
+    matches = _ANSWER_TAG_RE.findall(region)
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _extract_numeric_prediction(text: str) -> Optional[float]:
+    """The one number inside the answer block (optionally wrapped in `\\boxed{}` and followed by a unit)."""
+    inner = extract_answer_block(text)
+    if inner is None:
+        return None
+    candidate = inner.strip()
+    bm = _BOXED_RE.fullmatch(candidate)
+    if bm:
+        candidate = bm.group(1).strip()
     nums = _FLOAT_RE.findall(candidate)
-    if not nums:
+    if len(nums) != 1:
+        return None
+    m = _FLOAT_RE.search(candidate)
+    assert m is not None
+    if candidate[: m.start()].strip() not in ("", "="):
+        return None
+    if not _UNIT_SUFFIX_RE.match(candidate[m.end() :]):
         return None
     try:
-        val = float(nums[-1])
+        val = float(nums[0])
     except ValueError:
         return None
     return val if math.isfinite(val) else None
 
 
 def _extract_json_prediction(text: str) -> Optional[Dict[str, Any]]:
-    if not text or not isinstance(text, str):
+    """The JSON object inside the answer block (a ```json fence inside the block is accepted)."""
+    inner = extract_answer_block(text)
+    if inner is None:
         return None
-    candidates: List[str] = []
-    m = _ANSWER_TAG_RE.search(text)
-    if m:
-        inner = m.group(1).strip()
-        fm = _JSON_FENCE_RE.search(inner)
-        candidates.append(fm.group(1) if fm else inner)
-    fm_all = _JSON_FENCE_RE.findall(text)
-    if fm_all:
-        candidates.append(fm_all[-1])
-    # Fallback: outermost `{ ... }`
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        candidates.append(text[first_brace : last_brace + 1])
-
-    for cand in candidates:
-        try:
-            obj = json.loads(cand)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            return obj
-    return None
+    inner = inner.strip()
+    fm = _JSON_FENCE_RE.fullmatch(inner)
+    if fm:
+        inner = fm.group(1)
+    try:
+        obj = json.loads(inner)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def _axis_overlap(a_min: float, a_max: float, b_min: float, b_max: float) -> float:
@@ -1119,6 +1212,21 @@ def _verify_assembly_config(
                 checks_passed += 1
             else:
                 failed_checks.append(f"center:{p}:{chk['axis']}:{c_val:.4f}!={target:.4f}")
+        elif ctype == "coord":
+            p = chk["part"]
+            if p not in boxes:
+                failed_checks.append(f"coord:{p}:missing")
+                continue
+            target = eval_parametric_expr(chk["target"], cfg)
+            if target is None:
+                failed_checks.append(f"coord:{idx}:bad_target")
+                continue
+            i0, i1 = axis_idx[chk["axis"]]
+            c_val = boxes[p][i0] if chk["side"] == "min" else boxes[p][i1]
+            if abs(c_val - target) <= float(chk.get("tol", 0.01)):
+                checks_passed += 1
+            else:
+                failed_checks.append(f"coord:{p}:{chk['axis']}_{chk['side']}:{c_val:.4f}!={target:.4f}")
         elif ctype == "support":
             p = chk["part"]
             allowed_sups = set(chk["on"])
@@ -1126,6 +1234,8 @@ def _verify_assembly_config(
                 checks_passed += 1
             else:
                 failed_checks.append(f"support:{p}:not_on_{sorted(allowed_sups)}")
+        else:
+            failed_checks.append(f"unknown_check:{ctype}")
 
     clr_score = checks_passed / max(1, len(checks))
 
@@ -1228,7 +1338,7 @@ def verify_prediction(
     return res
 
 
-def verify_problem(problem: CADProblem, prediction: str) -> VerifyResult:
+def verify_problem(problem: GeoProblem, prediction: str) -> VerifyResult:
     return verify_prediction(prediction, problem.verifier_meta)
 
 
@@ -1310,7 +1420,7 @@ def score_jsonl(pred_path: Path, gold_path: Optional[Path] = None) -> Dict[str, 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Parametric-CAD-Bench generator & <1 ms deterministic verifier."
+        description="Engineering-Geometry-Bench generator & <1 ms deterministic verifier."
     )
     parser.add_argument("--export-jsonl", type=Path, help="Export Halo-compatible JSONL file.")
     parser.add_argument("--split", choices=SPLITS, default="test", help="Dataset split.")

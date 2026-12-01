@@ -1,8 +1,8 @@
-"""Safe, <0.1 ms, AST-only deterministic CAD Math + 3D AABB Co-Processor.
+"""Safe, <0.1 ms, AST-only deterministic Engineering Math + 3D AABB Co-Processor.
 
 Zero `eval`/`exec`, zero external dependencies (Python 3.12 stdlib only).
 Designed for inline `<think>` execution inside Halo-compatible LLM runtimes
-and for parametric expression evaluation in `Parametric-CAD-Bench`.
+and for parametric expression evaluation in `Engineering-Geometry-Bench`.
 
 Supported syntax:
   - Decimal & integer arithmetic: `+`, `-`, `*`, `×`, `·`, `⋅`, `/`, `÷`, `^`, `**`,
@@ -12,7 +12,7 @@ Supported syntax:
       `sqrt`, `abs`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`,
       `deg`, `rad`, `sind`, `cosd`, `tand`, `asind`, `acosd`, `atand`, `atan2d`,
       `min`, `max`
-  - 3D AABB / CAD helper functions:
+  - 3D AABB / geometry helper functions:
       - `aabb_gap(a_min, a_max, b_min, b_max)` -> signed 1D separation distance
         (>0 clearance, 0 flush contact, <0 overlap/clash)
       - `rot_extent(L, W, deg)` -> axis-aligned extent `|L*cos(deg)| + |W*sin(deg)|`
@@ -175,9 +175,9 @@ def _prev_non_ws(tokens: List[_Tok], idx: int) -> Tuple[int, bool, bool]:
 
 
 def extract_candidate_expr(prefix_text: str) -> Optional[str]:
-    """Extract the active numeric/CAD expression immediately preceding the trailing '='.
+    """Extract the active numeric/geometry expression immediately preceding the trailing '='.
 
-    Returns None if no valid, closed numeric/CAD expression ends at '='.
+    Returns None if no valid, closed numeric/geometry expression ends at '='.
     """
     if not prefix_text:
         return None
@@ -863,7 +863,7 @@ def _format_result(val: _NumericVal) -> Optional[str]:
 
 
 def eval_expr_str(raw_expr: str) -> Optional[str]:
-    """Safely parse and evaluate a standalone numeric/CAD expression (no variables).
+    """Safely parse and evaluate a standalone numeric/geometry expression (no variables).
 
     Returns clean formatted result string, or None if invalid/unsafe/bare constant.
     """
@@ -915,7 +915,7 @@ def eval_parametric_expr(
 
 
 def extract_and_eval_expr(prefix_text: str) -> Optional[Tuple[str, str, float]]:
-    """Extract and evaluate the active numeric/CAD expression ending at '=' in `prefix_text`.
+    """Extract and evaluate the active numeric/geometry expression ending at '=' in `prefix_text`.
 
     Returns `(expr_str, result_str, latency_ms)` or `None`.
     """

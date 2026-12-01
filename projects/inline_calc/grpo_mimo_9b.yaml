@@ -1,0 +1,89 @@
+# Halo offline GRPO: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B (qwen3_5) LoRA, one round on scored rollouts.
+#   1. Rollouts from the current policy (the merged SFT checkpoint for round 1) with the coprocessor on:
+#        python projects/inline_calc/eval_inline_calc.py --model <merged policy> --calc on --split train \
+#          --per-tier 150 --num-generations 8 --dump-offline-grpo offline_grpo_r1.jsonl
+#      Rewards come from calc_reward.py (verifier 0..1, concise-thinking bonus, recheck penalty).
+#      Each completion is {"role": "assistant", "reasoning_content": ..., "content": <answer>}.
+#      Rollouts also emit a per-token `completion_loss_mask` (0 on calculator-injected tokens, 1 on
+#      model-sampled tokens) consumed by Halo's OfflineGRPOTrainer (spans also saved in .injected.jsonl).
+#   2. Train with this config on those rows, starting from the same merged policy:
+#        PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#        python scripts/training/grpo/offline.py projects/inline_calc/grpo_mimo_9b.yaml \
+#          --model_name_or_path=<merged policy> --output_dir=checkpoints/inline-calc/grpo-r1-lora
+#   3. Merge: python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora> --output_dir <merged>
+# A later round N uses its own rollout file: run_modal.py writes a per-round copy of this config whose
+# dataset is offline_grpo_r<N>.jsonl (the `dataset` key cannot be overridden on the command line).
+
+# --- Model (overridden with --model_name_or_path=<merged SFT or previous round>) ---
+model_name_or_path: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B
+attn_implementation: flash_attention_2
+
+# --- Dataset ---
+dataset:
+- Johndo3/inline-calc-grpo-r1
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+loss_type: dapo
+advantage_method: quantile_norm
+kl_beta: 0.02
+min_log_prob: -3.0
+initial_min_log_prob: -0.5
+drop_degenerate_groups: true
+
+# --- LoRA ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+
+# --- Sequence Lengths ---
+max_prompt_length: 1024
+# Longer stored completions are cut from the end (that would drop the answer the reward scored), so the
+# rollout dump and this cap should agree; post-SFT completions are short. Chunked log-probs keep the
+# 248k-vocab logits from dominating memory on long rows.
+max_completion_length: 8192
+use_chunked_grpo_logprobs: true
+
+# --- Output (relative to the working directory; run_modal.py overrides it with --output_dir) ---
+output_dir: checkpoints/inline-calc/grpo-mimo-9b-lora
+eval_strategy: steps
+eval_steps: 50
+save_strategy: steps
+save_steps: 100
+save_total_limit: 2
+save_only_model: true
+
+# --- Eval-time generation off (a 9B model generating 50 long thinking samples per eval is slow) ---
+generate_eval_examples: false
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data loading ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

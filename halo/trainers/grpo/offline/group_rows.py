@@ -4,10 +4,12 @@ row per completion, carrying its group-relative advantage."""
 import logging
 from typing import Any
 
+from halo.data.collators.offline_grpo import COMPLETION_LOSS_MASK_COLUMN
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.objective.advantages import compute_group_advantages
 
@@ -27,11 +29,14 @@ def tokenize_offline_grpo_rows(
     drop_degenerate_groups: bool = False,
 ) -> dict[str, list]:
     tokenizer = resolve_tokenizer(processing_class)
-    columns = {
-        name: [] for name in ("prompt_input_ids", "completion_input_ids", "group_id", "group_size", "advantage")
-    }
-    for prompt, completions_list, rewards_list, idx in zip(
-        batch["prompt"], batch["completions"], batch["rewards"], indices, strict=True
+    has_loss_mask = COMPLETION_LOSS_MASK_COLUMN in batch
+    column_names = ("prompt_input_ids", "completion_input_ids", "group_id", "group_size", "advantage")
+    if has_loss_mask:
+        column_names = (*column_names, COMPLETION_LOSS_MASK_COLUMN)
+    columns = {name: [] for name in column_names}
+    loss_masks_batch = batch[COMPLETION_LOSS_MASK_COLUMN] if has_loss_mask else [None] * len(indices)
+    for prompt, completions_list, rewards_list, loss_masks_list, idx in zip(
+        batch["prompt"], batch["completions"], batch["rewards"], loss_masks_batch, indices, strict=True
     ):
         if len(completions_list) != len(rewards_list):
             raise ValueError(
@@ -39,6 +44,11 @@ def tokenize_offline_grpo_rows(
                 f"{len(rewards_list)} rewards — each completion needs exactly one reward "
                 f"(silent zip truncation would train on mispaired advantages and record a "
                 f"wrong group_size)."
+            )
+        if has_loss_mask and len(loss_masks_list) != len(completions_list):
+            raise ValueError(
+                f"Offline GRPO row {idx}: {len(completions_list)} completions but "
+                f"{len(loss_masks_list)} {COMPLETION_LOSS_MASK_COLUMN} entries."
             )
         # Dropped at tokenization rather than in the loss, which also skips those rows' forwards and holds
         # across every mode, PP's metadata denominators included.
@@ -63,12 +73,35 @@ def tokenize_offline_grpo_rows(
                 f"Offline GRPO row {idx}: the prompt tokenizes to no tokens, so its completions "
                 f"would train against no context. Fix or drop the row."
             )
-        for completion_ids, advantage in zip(completion_ids_list, advantages_list, strict=True):
+        row_loss_masks = loss_masks_list if has_loss_mask else [None] * len(completion_ids_list)
+        for completion_ids, advantage, raw_mask in zip(
+            completion_ids_list, advantages_list, row_loss_masks, strict=True
+        ):
             columns["prompt_input_ids"].append(prompt_ids)
             columns["completion_input_ids"].append(completion_ids)
             columns["group_id"].append(idx)
             columns["group_size"].append(len(completions_list))
             columns["advantage"].append(advantage)
+            if has_loss_mask:
+                mask = [int(v) for v in raw_mask]
+                if (
+                    len(mask) == len(completion_ids) - 1
+                    and completion_ids
+                    and completion_ids[-1] == tokenizer.eos_token_id
+                ):
+                    mask = mask + [1]
+                elif (
+                    is_bounded_length(max_completion_length)
+                    and len(completion_ids) == max_completion_length
+                    and len(mask) > max_completion_length
+                ):
+                    mask = mask[:max_completion_length]
+                if len(mask) != len(completion_ids):
+                    raise ValueError(
+                        f"Offline GRPO row {idx}: {COMPLETION_LOSS_MASK_COLUMN} length {len(mask)} "
+                        f"does not match completion_input_ids length {len(completion_ids)}."
+                    )
+                columns[COMPLETION_LOSS_MASK_COLUMN].append(mask)
     return columns
 
 

@@ -1,13 +1,16 @@
-"""Deterministic dataset & SFT cold-start trace generator for Parametric-CAD-Bench.
+"""Deterministic dataset & SFT cold-start trace generator for Engineering-Geometry-Bench.
 
 Zero private data, zero external dependencies (Python 3.12 stdlib only).
 Produces strictly disjoint `train`, `val`, and `test` splits (verified by
-`cad_bench.assert_no_split_overlap`) plus clean `<think>...</think><answer>...</answer>`
-SFT cold-start traces that invoke `cad_coprocessor` (`<expr> = <exact_result>`)
-and immediately accept exact results without self-doubt or recheck loops.
+`geo_bench.assert_no_split_overlap`, plus zero assembly gold overlap) and SFT cold-start
+rows whose assistant turn carries the reasoning in `reasoning_content` and only the
+`<answer>...</answer>` in `content`. The model's chat template renders that as
+`<think>` + reasoning + `</think>` + answer, i.e. exactly one think block. The reasoning
+invokes `calc_coprocessor` inline (`<expr> = <exact_result>`) and accepts the exact
+results without self-doubt or recheck loops.
 
-Usage:
-    python3 generate_dataset.py --out /mnt/halo/cad_graft/data \\
+Usage (from the repository root):
+    python3 projects/inline_calc/generate_dataset.py --out data/inline_calc \\
         --n-train 1200 --n-val 150 --n-test 150
 """
 
@@ -16,30 +19,32 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
-from cad_bench import (
-    CADProblem,
+from geo_bench import (
+    GeoProblem,
     TIERS,
+    _fmt_num,
     assert_no_split_overlap,
     generate_tier,
     verify_prediction,
 )
-from cad_coprocessor import eval_parametric_expr, extract_and_eval_expr
+from calc_coprocessor import eval_parametric_expr, extract_and_eval_expr
 
 
 def _eval_inline(expr: str) -> Tuple[str, str]:
-    """Evaluate `expr` through `cad_coprocessor` exactly as the inline graft sees it."""
+    """Evaluate `expr` through `calc_coprocessor` exactly as the inline graft sees it."""
     probe = f"{expr} ="
     res = extract_and_eval_expr(probe)
     if res is None:
-        raise ValueError(f"cad_coprocessor rejected SFT expression: {expr!r}")
+        raise ValueError(f"calc_coprocessor rejected SFT expression: {expr!r}")
     _, val_str, _ = res
     return f"{expr} = {val_str}", val_str
 
 
-def _build_stackup_trace(problem: CADProblem) -> Tuple[str, int]:
+def _build_stackup_trace(problem: GeoProblem) -> Tuple[str, str, int]:
     parts = problem.signature.split(":")
     subtype = parts[0]
     steps: List[str] = []
@@ -120,11 +125,10 @@ def _build_stackup_trace(problem: CADProblem) -> Tuple[str, int]:
             steps.append(f"Minimum total block width: {s2} mm.")
             steps.append(f"Worst-case maximum clearance: {s3} mm.")
 
-    think = "\n".join(steps)
-    return f"<think>\n{think}\n</think>\n<answer>{ans}</answer>", eq_calls
+    return "\n".join(steps), f"<answer>{ans}</answer>", eq_calls
 
 
-def _build_trig3d_trace(problem: CADProblem) -> Tuple[str, int]:
+def _build_trig3d_trace(problem: GeoProblem) -> Tuple[str, str, int]:
     parts = problem.signature.split(":")
     subtype = parts[0]
     steps: List[str] = []
@@ -195,104 +199,156 @@ def _build_trig3d_trace(problem: CADProblem) -> Tuple[str, int]:
             steps.append(f"Cosine of elbow angle: {s1}.")
             steps.append(f"Elbow-down angle theta2: {s2} deg.")
 
-    think = "\n".join(steps)
-    return f"<think>\n{think}\n</think>\n<answer>{ans}</answer>", eq_calls
+    return "\n".join(steps), f"<answer>{ans}</answer>", eq_calls
 
 
-def _build_assembly_trace(problem: CADProblem) -> Tuple[str, int]:
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _nominal(expr: str, cfg: Mapping[str, float]) -> str:
+    """Substitute nominal slider values into a parametric expression (for an inline coprocessor check)."""
+    return _IDENT_RE.sub(lambda m: _fmt_num(cfg[m.group(0)], 4) if m.group(0) in cfg else m.group(0), expr)
+
+
+def _num(expr: str, cfg: Mapping[str, float]) -> str:
+    val = eval_parametric_expr(expr, cfg)
+    if val is None:
+        raise ValueError(f"Cannot evaluate {expr!r} at nominal values")
+    return _fmt_num(val, 6)
+
+
+def _gap_line(gold: Mapping[str, Mapping[str, str]], a: str, b: str, axis: str, cfg: Mapping[str, float]) -> str:
+    a0, a1 = _num(gold[a][f"{axis}_min"], cfg), _num(gold[a][f"{axis}_max"], cfg)
+    b0, b1 = _num(gold[b][f"{axis}_min"], cfg), _num(gold[b][f"{axis}_max"], cfg)
+    line, _ = _eval_inline(f"aabb_gap({a0}, {a1}, {b0}, {b1})")
+    return line
+
+
+def _build_assembly_trace(problem: GeoProblem) -> Tuple[str, str, int]:
     meta = problem.verifier_meta
-    archetype = meta["archetype"]
-    c0 = meta["slider_configs"][0]
     gold = problem.gold_answer
+    c0 = meta["slider_configs"][0]
+    st = meta["structure"]
+    axis = st["axis"]
+    ax = axis.upper()
     steps: List[str] = []
     eq_calls = 0
 
-    if archetype == "electronics_enclosure":
-        steps.append(
-            "Define all 7 parts parametrically from (W, D, wall, clr, st_h, pcb_h, comp_h, lid_h):"
-        )
-        steps.append(
-            "- base: [0, W] x [0, D] x [0, wall]; wall_left/wall_right rest on z=wall up to wall+st_h+pcb_h+comp_h."
-        )
-        steps.append(
-            "- standoff_l/standoff_r rest on z=wall with height st_h, supporting pcb at z=[wall+st_h, wall+st_h+pcb_h]."
-        )
-        steps.append(
-            "- lid rests flush on both side walls at z=[wall+st_h+pcb_h+comp_h, wall+st_h+pcb_h+comp_h+lid_h]."
-        )
-        # Nominal sanity check using inline aabb_gap
-        wall, clr = c0["wall"], c0["clr"]
-        W = c0["W"]
-        pcb_x0 = eval_parametric_expr("wall + clr", c0)
-        pcb_x1 = eval_parametric_expr("W - wall - clr", c0)
-        assert pcb_x0 is not None and pcb_x1 is not None
-        s1, _ = _eval_inline(f"aabb_gap(0, {wall}, {pcb_x0}, {pcb_x1})")
-        s2, _ = _eval_inline(f"aabb_gap({pcb_x0}, {pcb_x1}, {W - wall}, {W})")
-        eq_calls += 2
-        steps.append(f"Nominal X-clearance check: left {s1} mm, right {s2} mm (matches clr={clr}).")
-
-    elif archetype == "bracket_shaft_mount":
-        steps.append(
-            "Define all 5 parts parametrically from (L, W, plate_h, br_t, br_h, clr, shaft_d, margin):"
-        )
-        steps.append(
-            "- base_plate: [0, L] x [0, W] x [0, plate_h]; bracket_l/bracket_r inset by margin on X/Y, z=[plate_h, plate_h+br_h]."
-        )
-        steps.append(
-            "- shaft centered at Y=W/2, Z=plate_h+br_h/2 with cross-section shaft_d x shaft_d and X in [margin+br_t+clr, L-margin-br_t-clr]."
-        )
-        steps.append(
-            "- pedestal supports shaft flush from z=plate_h to z=plate_h+(br_h-shaft_d)/2."
-        )
-        br_l_x1 = eval_parametric_expr("margin + br_t", c0)
-        sh_x0 = eval_parametric_expr("margin + br_t + clr", c0)
-        sh_x1 = eval_parametric_expr("L - margin - br_t - clr", c0)
-        assert br_l_x1 is not None and sh_x0 is not None and sh_x1 is not None
-        s1, _ = _eval_inline(f"aabb_gap({c0['margin']}, {br_l_x1}, {sh_x0}, {sh_x1})")
+    if problem.subtype == "column_bridge":
+        n = st["n"]
+        cw = next(c["target"] for c in meta["checks"] if c["type"] == "dim" and c["part"] == "col_1" and c["axis"] == axis)
+        steps.append(f"Stack: plinth on Z=0, {n} columns on the plinth ordered along {ax}, bridge on the columns.")
+        s1, cw_val = _eval_inline(_nominal(cw, c0))
         eq_calls += 1
-        steps.append(f"Nominal axial shaft-to-bracket clearance: {s1} mm (matches clr={c0['clr']}).")
-
-    else:  # stepped_riser_stack
+        steps.append(f"Column {ax}-width cw = {cw}. At the nominal values: {s1} mm, positive, so the layout fits.")
         steps.append(
-            "Define all 4 parts parametrically from (W, D, h1, h2, h3, step_x, step_y, clr):"
+            f"Column i spans {ax} from step + (i - 1) * (cw + clr) to step + i * cw + (i - 1) * clr; "
+            f"col_{n} ends at the far inset."
         )
-        steps.append(
-            "- plinth: [0, W] x [0, D] x [0, h1]; riser_a/riser_b span z=[h1, h1+h2] with centered X channel clr."
-        )
-        steps.append(
-            "- bridge rests flush on both risers over [step_x, W-step_x] x [step_y, D-step_y] x [h1+h2, h1+h2+h3]."
-        )
-        ra_x1 = eval_parametric_expr("(W - clr) / 2", c0)
-        rb_x0 = eval_parametric_expr("(W + clr) / 2", c0)
-        rb_x1 = eval_parametric_expr("W - step_x", c0)
-        assert ra_x1 is not None and rb_x0 is not None and rb_x1 is not None
-        s1, _ = _eval_inline(f"aabb_gap({c0['step_x']}, {ra_x1}, {rb_x0}, {rb_x1})")
+        steps.append(f"Nominal channel col_1 to col_2: {_gap_line(gold, 'col_1', 'col_2', axis, c0)} mm, equal to clr.")
         eq_calls += 1
-        steps.append(f"Nominal center channel width: {s1} mm (matches clr={c0['clr']}).")
+        s2, _ = _eval_inline(_nominal("h1 + h2 + h3", c0))
+        eq_calls += 1
+        steps.append(f"Z: plinth [0, h1], columns [h1, h1 + h2], bridge [h1 + h2, h1 + h2 + h3]; nominal top {s2} mm.")
+        steps.append(f"Bridge {ax} span: {gold['bridge'][axis + '_min']} to {gold['bridge'][axis + '_max']}.")
+    elif problem.subtype == "enclosure_rails":
+        n = st["n"]
+        wa = next(p for p in gold if p.startswith("wall_"))
+        steps.append(
+            f"Stack: base, two side walls across {ax}, {n} standoff rails on the base, pcb on the rails, lid on the walls."
+        )
+        s1, _ = _eval_inline(_nominal(gold["pcb"][f"{axis}_max"] + " - (" + gold["pcb"][f"{axis}_min"] + ")", c0))
+        eq_calls += 1
+        steps.append(f"PCB {ax}-width at the nominal values: {s1} mm.")
+        if n > 2:
+            pitch_expr = (
+                f"({gold['standoff_2'][axis + '_min']}) - ({gold['standoff_1'][axis + '_min']})"
+            )
+            s2, _ = _eval_inline(_nominal(pitch_expr, c0))
+            eq_calls += 1
+            steps.append(f"Rail pitch (even spacing, first and last flush with the PCB edges): {s2} mm.")
+        steps.append(f"Nominal PCB clearance to {wa}: {_gap_line(gold, wa, 'pcb', axis, c0)} mm, equal to clr.")
+        eq_calls += 1
+        s3, _ = _eval_inline(_nominal("wall + st_h + pcb_h + comp_h + lid_h", c0))
+        eq_calls += 1
+        steps.append(f"Z: base [0, wall], rails up to wall + st_h, pcb above, lid at wall + st_h + pcb_h + comp_h; nominal top {s3} mm.")
+    else:  # shaft_mount
+        k = st["k"]
+        shafts = ["shaft"] if k == 1 else [f"shaft_{j}" for j in range(1, k + 1)]
+        ba = next(p for p in gold if p.startswith("bracket_"))
+        steps.append(f"Stack: base plate, two brackets across {ax}, {k} pedestal(s) on the plate, a shaft on each pedestal.")
+        sh = shafts[0]
+        s1, _ = _eval_inline(_nominal(f"{gold[sh][axis + '_max']} - ({gold[sh][axis + '_min']})", c0))
+        eq_calls += 1
+        steps.append(f"Shaft {ax}-length between the brackets at the nominal values: {s1} mm.")
+        steps.append(f"Nominal axial clearance {ba} to {sh}: {_gap_line(gold, ba, sh, axis, c0)} mm, equal to clr.")
+        eq_calls += 1
+        s2, _ = _eval_inline(_nominal("plate_h + (br_h - shaft_d) / 2", c0))
+        eq_calls += 1
+        steps.append(f"Pedestal top = shaft bottom = plate_h + (br_h - shaft_d) / 2; nominal {s2} mm.")
 
-    think = "\n".join(steps)
+    steps.append("All parts are defined; writing the parametric JSON.")
     ans_json = json.dumps(gold, indent=2)
-    return f"<think>\n{think}\n</think>\n<answer>\n{ans_json}\n</answer>", eq_calls
+    return "\n".join(steps), f"<answer>\n{ans_json}\n</answer>", eq_calls
 
 
-def build_sft_trace(problem: CADProblem) -> Tuple[str, int]:
-    """Build and verify a concise, co-processor-invoking SFT trace for `problem`."""
+def build_sft_trace(problem: GeoProblem) -> Tuple[str, str, int]:
+    """Build and verify a concise, coprocessor-invoking SFT trace for `problem`.
+
+    Returns `(reasoning, answer_content, eq_calls)`. The reasoning goes into the assistant
+    message's `reasoning_content`, the answer into `content`.
+    """
     if problem.tier == "stackup":
-        trace, eq_calls = _build_stackup_trace(problem)
+        reasoning, answer, eq_calls = _build_stackup_trace(problem)
     elif problem.tier == "trig3d":
-        trace, eq_calls = _build_trig3d_trace(problem)
+        reasoning, answer, eq_calls = _build_trig3d_trace(problem)
     elif problem.tier == "assembly":
-        trace, eq_calls = _build_assembly_trace(problem)
+        reasoning, answer, eq_calls = _build_assembly_trace(problem)
     else:
         raise ValueError(f"Unknown tier: {problem.tier!r}")
 
-    res = verify_prediction(trace, problem.verifier_meta)
+    full = render_completion_text(reasoning, answer)
+    res = verify_prediction(full, problem.verifier_meta)
     if not res.passed or res.reward < 0.999:
         raise AssertionError(
             f"Generated SFT trace failed verifier for {problem.id} ({problem.subtype}): "
             f"reason={res.reason}, reward={res.reward}, details={res.details}"
         )
-    return trace, eq_calls
+    return reasoning, answer, eq_calls
+
+
+def sft_reasoning_text(reasoning: str) -> str:
+    """The exact `reasoning_content` string stored for a trace (newline-delimited inside the block)."""
+    return f"\n{reasoning}\n"
+
+
+def sft_content_text(answer: str) -> str:
+    """The exact `content` string stored for a trace (the answer only)."""
+    return f"\n{answer}"
+
+
+def render_completion_text(reasoning: str, answer: str) -> str:
+    """What the model emits after the generation prompt: `<think>` + reasoning + `</think>` + answer."""
+    return f"<think>{sft_reasoning_text(reasoning)}</think>{sft_content_text(answer)}"
+
+
+def build_sft_row(problem: GeoProblem) -> Tuple[Dict[str, Any], int, int]:
+    """One Halo SFT chat row: user prompt, assistant reasoning_content + answer-only content."""
+    reasoning, answer, eq_calls = build_sft_trace(problem)
+    row = {
+        "id": problem.id,
+        "tier": problem.tier,
+        "subtype": problem.subtype,
+        "messages": [
+            {"role": "user", "content": problem.prompt},
+            {
+                "role": "assistant",
+                "reasoning_content": sft_reasoning_text(reasoning),
+                "content": sft_content_text(answer),
+            },
+        ],
+    }
+    return row, eq_calls, len(reasoning) + len(answer)
 
 
 def _counts_per_tier(total: int) -> Dict[str, int]:
@@ -301,9 +357,9 @@ def _counts_per_tier(total: int) -> Dict[str, int]:
     return {t: base + (1 if i < rem else 0) for i, t in enumerate(TIERS)}
 
 
-def _generate_split(split: str, total: int) -> List[CADProblem]:
+def _generate_split(split: str, total: int) -> List[GeoProblem]:
     counts = _counts_per_tier(total)
-    out: List[CADProblem] = []
+    out: List[GeoProblem] = []
     for t in TIERS:
         if counts[t] > 0:
             out.extend(generate_tier(t, split=split, count=counts[t]))
@@ -349,18 +405,9 @@ def generate_all(
         total_chars = 0
         with p.open("w", encoding="utf-8") as f:
             for prob in probs:
-                trace, eq_calls = build_sft_trace(prob)
+                rec, eq_calls, n_chars = build_sft_row(prob)
                 total_eq_calls += eq_calls
-                total_chars += len(trace)
-                rec = {
-                    "id": prob.id,
-                    "tier": prob.tier,
-                    "subtype": prob.subtype,
-                    "messages": [
-                        {"role": "user", "content": prob.prompt},
-                        {"role": "assistant", "content": trace},
-                    ],
-                }
+                total_chars += n_chars
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         split_files[name] = p
         sft_stats[name] = {
@@ -384,7 +431,7 @@ def generate_all(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate disjoint train/val/test Parametric-CAD-Bench splits and SFT cold-start traces."
+        description="Generate disjoint train/val/test Engineering-Geometry-Bench splits and SFT cold-start traces."
     )
     parser.add_argument("--out", type=Path, required=True, help="Output directory.")
     parser.add_argument("--n-train", type=int, default=1200, help="Total training problems (split across 3 tiers).")
