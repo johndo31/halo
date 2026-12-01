@@ -888,11 +888,16 @@ def _is_terminating_denom(q: int) -> Tuple[bool, int]:
 def _format_decimal_clean(d: Decimal, max_places: Optional[int] = None) -> Optional[str]:
     if not d.is_finite():
         return None
+    if d != 0 and d.adjusted() >= MAX_OUTPUT_DIGITS:
+        return None
     if max_places is not None:
         q = Decimal(10) ** (-max_places)
         with localcontext() as ctx:
             ctx.prec = max(64, MAX_OUTPUT_DIGITS + 16)
-            d = d.quantize(q)
+            try:
+                d = d.quantize(q)
+            except InvalidOperation:
+                return None
     if d == 0:
         return "0"
     s = format(d, "f")

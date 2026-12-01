@@ -280,7 +280,8 @@ def run_watched(
     `tick_seconds` while the child lives; its errors are printed, not raised. A non-zero exit raises
     CalledProcessError. Any exception here (including KeyboardInterrupt) kills the child first.
     """
-    sink = out if out is not None else sys.stdout.buffer
+    sink: Any = out if out is not None else getattr(sys.stdout, "buffer", sys.stdout)
+    is_text_sink = out is None and not hasattr(sys.stdout, "buffer")
     proc = subprocess.Popen(
         list(cmd),
         cwd=cwd,
@@ -303,7 +304,7 @@ def run_watched(
                 break
             last_activity[0] = time.monotonic()
             try:
-                sink.write(chunk)
+                sink.write(chunk.decode("utf-8", errors="replace") if is_text_sink else chunk)
                 sink.flush()
             except Exception:  # a broken sink must not stop the pump (the child would block on a full pipe)
                 pass

@@ -91,6 +91,11 @@ class TestResultPrecision(unittest.TestCase):
         self.assertEqual(calc_coprocessor.eval_expr_str("174.26 / 7"), "24.89429")
         self.assertEqual(calc_coprocessor.eval_expr_str("cosd(36.41)"), "0.8047902")
 
+    def test_huge_float_returns_none_without_raising(self) -> None:
+        # Exceeding MAX_OUTPUT_DIGITS on the float path must return None, never raise decimal.InvalidOperation.
+        self.assertIsNone(calc_coprocessor.eval_expr_str("sin(1) * 10^100 * 10^100"))
+        self.assertIsNone(calc_coprocessor.extract_and_eval_expr("x = sin(1) * 10^100 * 10^100 ="))
+
     def test_exact_values_stay_exact(self) -> None:
         cases = {
             "3.00 + 10.20 + 1.00 + 16.31 + 3.25 + 2.00": "35.76",

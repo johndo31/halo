@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import modal
 
 LOCAL_PROJECT_DIR = Path(__file__).resolve().parent
+LOCAL_REPO_DIR = LOCAL_PROJECT_DIR.parent.parent
 # Locally the sibling module sits next to this file; in the containers it is on PYTHONPATH (image env below).
 sys.path.insert(0, str(LOCAL_PROJECT_DIR))
 
@@ -79,6 +80,14 @@ ORCHESTRATOR_TIMEOUT_S = 24 * 3600  # Modal's maximum; the orchestrator only wai
 
 app = modal.App("halo-inline-calc")
 
+# Halo files patched in this checkout for offline-GRPO `completion_loss_mask` support (must overlay `/workspace`).
+PATCHED_HALO_FILES = (
+    "halo/data/collators/offline_grpo.py",
+    "halo/trainers/grpo/offline/group_rows.py",
+    "halo/trainers/grpo/offline/pipeline_loss.py",
+    "halo/trainers/grpo/offline/trainer.py",
+)
+
 image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.0")
     .entrypoint([])
@@ -95,8 +104,14 @@ image = (
             "HALO_IN_CONTAINER": "1",
         }
     )
-    .add_local_dir(str(LOCAL_PROJECT_DIR), remote_path=f"{REPO}/{PROJECT}", ignore=["runs", "**/__pycache__"])
+    .add_local_dir(
+        str(LOCAL_PROJECT_DIR),
+        remote_path=f"{REPO}/{PROJECT}",
+        ignore=["runs", "data_local", "**/__pycache__"],
+    )
 )
+for _rel in PATCHED_HALO_FILES:
+    image = image.add_local_file(str(LOCAL_REPO_DIR / _rel), remote_path=f"{REPO}/{_rel}")
 
 volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 hf_secret = modal.Secret.from_name(HF_SECRET_NAME)
@@ -197,7 +212,11 @@ def _train_and_merge(
     if stage_status(Path(MARKERS), sub, fp) != "done":
         begin_stage(Path(MARKERS), sub, fp, cfg)
         _prepare_train_dir(lora)
-        _run([*train_cmd, f"--output_dir={lora}", "--resume_from_checkpoint=true"], opts, progress_paths=(lora,))
+        _run(
+            [*train_cmd, f"--output_dir={lora}", "--resume_from_checkpoint=true", "--overwrite_output_dir=true"],
+            opts,
+            progress_paths=(lora,),
+        )
         finish_stage(Path(MARKERS), sub, fp, cfg)
         _commit()
     _wipe(merged)  # a merge that did not finish (the step's DONE marker is written after it)
@@ -242,6 +261,7 @@ def prep_data(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) 
 @app.function(image=image, cpu=2.0, volumes={VOL: volume}, secrets=[hf_secret], timeout=TIMEOUT_MIN["upload"] * 60)
 def upload_file(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
     """Publish one volume file as `path_in_repo` of a Hub dataset (re-uploading overwrites)."""
+    _ensure_dirs()
     fp = _begin(key, cfg, force)
     if fp is None:
         return
@@ -336,6 +356,7 @@ def publish(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) ->
     """Upload a merged checkpoint (with the base tokenizer and chat template) as <hf_user>/inline-calc-mimo-9b-<tag>."""
     from transformers import AutoTokenizer  # noqa: PLC0415 - only in the image
 
+    _ensure_dirs()
     fp = _begin(key, cfg, force)
     if fp is None:
         return
@@ -403,7 +424,10 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if stage == "grpo":
         return grpo(int(p["round_idx"]))
     if stage == "eval":
-        return [_eval_step("base", ["off", "on"], **full), _eval_step(p["model_tag"], ["off", "on"], **full)]
+        steps = [_eval_step("base", ["off", "on"], **full)]
+        if p["model_tag"] != "base":
+            steps.append(_eval_step(p["model_tag"], ["off", "on"], **full))
+        return steps
     if stage == "publish":
         if not hf_user:
             raise SystemExit("--hf-user is required for publish")
