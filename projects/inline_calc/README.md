@@ -167,14 +167,48 @@ repository root, with the Python that has `modal` installed:
 
 ```bash
 modal deploy projects/inline_calc/run_modal.py                                  # once, and after every code change
+python projects/inline_calc/run_modal.py launch --stage gpucheck                # first: batching parity on the GPU
 python projects/inline_calc/run_modal.py launch --stage smoke                   # 2 problems/tier, base, calc off+on
 python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
 python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3   # data, base eval, SFT, GRPO r1, eval
 ```
 
 `launch` takes the same flags as before (`--stage`, `--hf-user`, `--round-idx`, `--model-tag`, `--smoke-per-tier`,
-`--calib-per-tier`, `--force`, `--public`, `--stall-min`, `--commit-min`, `--timeout-min`, `--batch-size`) and runs
+`--calib-per-tier`, `--force`, `--public`, `--stall-min`, `--commit-min`, `--timeout-min`, `--batch-size`,
+`--hold-min`) and runs
 **the code of the last `modal deploy`**, so redeploy after editing anything in this folder.
+
+**GPU self-check (`--stage gpucheck`).** Run it before trusting calibration or evaluation, and again after
+changing the generation code. One GPU step (45 min timeout, stall watchdog as usual) runs `gpu_selfcheck.py` on
+the base model in bf16 with the evaluator's own loader and attention implementation, and saves its report to
+`inline_calc/evals/gpucheck_<gpu>.json` (e.g. `gpucheck_rtxpro6000.json`); the step fails if the check fails.
+It checks: the tiny-model unit test in the image; greedy decoding, calculator off, of 6 test problems (2 per tier)
+with stock `model.generate` (batch 1) as reference against our continuous-batching backend with 6 slots and with
+2 slots (evictions and refills); greedy with the calculator on, 1 slot vs 3 slots (stock generate has no
+calculator); and a sampled run (eval settings, seed 0) of 3 problems, 1 slot vs 3 slots. Each problem has its own
+token budget (fractions of 768), so rows end at different steps and refills merge into running caches.
+In the report look at `passed`, `failures` and `warnings` first, then, per comparison, `per_problem[...]`
+`first_divergence` (`identical` or the first differing token index) and `class`: `early_likely_bug` (before
+16 tokens: positions, masks or cache merge; always a failure), `within_64` (a failure for the greedy calc-off
+comparisons, a warning elsewhere) and `late_bf16_noise` (reported only: batched bf16 kernels differ slightly).
+`greedy_on.injections` gives calculator fires per problem and whether injected spans match before any divergence;
+`env` and `perf` give GPU, torch/transformers versions, attention implementation, load time, tokens/s and peak
+memory per run. A finished check is skipped until the code it exercises changes (its marker key carries that
+fingerprint); `--force` reruns it.
+
+```bash
+python projects/inline_calc/run_modal.py launch --stage gpucheck                # ~15-20 min of GPU
+modal volume get halo-runs inline_calc/evals/gpucheck_rtxpro6000.json -
+python projects/inline_calc/run_modal.py launch --stage gpucheck --hold-min 20  # then test cancel / sleep
+```
+
+`--hold-min N` keeps the GPU step alive for N minutes after the checks (the checks are skipped if already done
+for this code), printing `[hold] heartbeat ...` and writing `inline_calc/evals/gpucheck_<gpu>_hold.json` (beats,
+last beat time, `completed`) every minute; its timeout grows by N. Use it to test `cancel`: the log should show
+the GPU step call cancelled before the orchestrator, `status` should show no locks held afterwards, `modal app
+list` no running GPU task, and the hold file should stop at a beat before `planned_end_unix` with
+`completed: false`. To test unattended running, launch with a hold, put the Mac to sleep, and afterwards check that
+the hold file's beats continued through the sleep and ended with `completed: true`.
 
 **GPU type.** A deploy bakes `INLINE_CALC_GPU` into the functions, so each GPU type is its own app,
 `halo-inline-calc-<gpu>` (default `halo-inline-calc-rtxpro6000`). To use another GPU, deploy and launch with the
@@ -239,6 +273,8 @@ python3 test_inline_fixes.py     # result precision, where the calculator fires,
 python3 test_resume.py           # durable JSONL, fingerprints, stage markers, stall watchdog, eval/rollout resume
 python3 test_continuous_batching.py        # scheduler with a stub model: eviction, immediate saves, refills, order
 python3 test_continuous_batching_torch.py  # in the image: tiny qwen3_5, batched rows == decoding alone (skips w/o torch)
+python3 test_gpu_selfcheck.py              # gpucheck report logic: divergence rules, span parity, per-job budgets
+python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order, gpucheck hold plan
 ```
 
 ## Known limitations

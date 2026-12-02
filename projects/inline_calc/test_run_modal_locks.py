@@ -204,6 +204,28 @@ class LockCancelTest(unittest.TestCase):
         self.assertLess(cancel_at, release_at)
         self.assertEqual(self.locks.d, {})
 
+    def test_gpucheck_hold_starts_when_done_with_extra_lock_and_timeout(self) -> None:
+        base = {"hf_user": "", "private": True, "smoke_per_tier": 2, "bench_sha": "x", "gen_sha": "y",
+                "sft_yaml_sha": "", "grpo_yaml_sha": "", "gpucheck_sha": "abc"}
+        plan = run_modal.build_plan("gpucheck", {**base, "hold_min": 5.0})
+        step = plan[0]
+        self.assertEqual(run_modal._plan_keys(plan), [step["key"], step["lock"]])
+        timeouts: List[int] = []
+        held: List[List[str]] = []
+        fn = FakeFn(self.log, on_get=lambda c: held.append(sorted(self.locks.d)))
+        fn.with_options = lambda **kw: (timeouts.append(kw["timeout"]), fn)[1]  # type: ignore[method-assign]
+        with mock.patch.object(run_modal, "_is_done", lambda key, cfg: True), \
+                mock.patch.dict(run_modal.STEP_FUNCTIONS, {"gpucheck": fn}):
+            run_modal._run_plan("gpucheck", plan, False, OPTS, "orch-1")
+            self.assertEqual(held, [sorted([step["key"], step["lock"]])])  # done, but the hold still starts
+            self.assertEqual(timeouts, [(run_modal.TIMEOUT_MIN["gpucheck"] + 7) * 60])
+            no_hold = run_modal.build_plan("gpucheck", base)
+            run_modal._run_plan("gpucheck", no_hold, False, OPTS, "orch-1")
+            self.assertEqual(fn.n, 1)  # done and no hold: skipped
+        self.assertEqual(self.locks.d, {})
+        with self.assertRaises(SystemExit):
+            run_modal.build_plan("smoke", {**base, "hold_min": 1.0})
+
     def test_wait_stopped_is_bounded(self) -> None:
         FakeCall("child-z", self.log)  # never stops
         t0 = time.time()

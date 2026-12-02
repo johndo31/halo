@@ -25,6 +25,7 @@ Cost safety and restartability:
 
 Run from the repository root (README.md: resuming, monitoring), with the Python that has `modal` installed:
     modal deploy projects/inline_calc/run_modal.py              # after every code change; bakes in INLINE_CALC_GPU
+    python projects/inline_calc/run_modal.py launch --stage gpucheck               # continuous-batching parity on the GPU
     python projects/inline_calc/run_modal.py launch --stage smoke                  # base model, 2 problems/tier
     python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
     python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -103,6 +105,7 @@ TIMEOUT_MIN: Dict[str, int] = {
     "rollouts": 360,  # 450 prompts x 8 generations at up to 8k tokens
     "grpo": 240,  # offline GRPO + merge
     "publish": 90,
+    "gpucheck": 45,  # gpu_selfcheck.py: greedy/sampled parity of continuous batching (+ --hold-min if given)
 }
 ORCHESTRATOR_TIMEOUT_S = 24 * 3600  # Modal's maximum; the orchestrator only waits (0.25 CPU)
 
@@ -420,6 +423,63 @@ def publish(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) ->
     _finish(key, cfg, fp)
 
 
+def _gpucheck_paths() -> Tuple[str, str]:
+    """(self-check report, hold heartbeat file) for this GPU type."""
+    stem = f"{EVALS}/gpucheck_{GPU_TAG.rstrip('_')}"
+    return f"{stem}.json", f"{stem}_hold.json"
+
+
+def _hold(minutes: float, path: str) -> None:
+    """Keep this GPU call alive for `minutes`, printing and committing a heartbeat every minute, so `cancel` and
+    unattended running (local machine asleep) can be tested: the heartbeat file shows how far the hold got."""
+    from run_state import write_json_atomic  # noqa: PLC0415
+
+    t0 = time.time()
+    end = t0 + minutes * 60
+    state: Dict[str, Any] = {"call_id": modal.current_function_call_id(), "hold_min": minutes, "started_unix": t0,
+                             "planned_end_unix": end, "beats": 0, "completed": False}
+    while True:
+        now = time.time()
+        state.update(beats=state["beats"] + 1, last_beat_unix=now,
+                     last_beat_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)))
+        write_json_atomic(Path(path), state)
+        _commit()
+        print(f"[hold] heartbeat {state['beats']} at {state['last_beat_utc']}: GPU step alive, "
+              f"{max(0.0, end - now) / 60:.1f} min left", flush=True)
+        if now >= end:
+            break
+        time.sleep(min(60.0, end - now))
+    state["completed"] = True
+    write_json_atomic(Path(path), state)
+    _commit()
+    print(f"[hold] done after {(time.time() - t0) / 60:.1f} min", flush=True)
+
+
+@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["gpucheck"] * 60)
+def gpucheck(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """Run gpu_selfcheck.py (report on the volume; a failed check fails the step), then hold the GPU call for
+    `opts["hold_min"]` minutes if asked. The marker key carries the code fingerprint, so a code change reruns it."""
+    _ensure_dirs()
+    report, hold_file = _gpucheck_paths()
+    fp = _begin(key, cfg, force)
+    if fp is not None:
+        cmd = ["python", f"{PROJECT}/gpu_selfcheck.py", "--out", report,
+               "--max-new-tokens", str(cfg["max_new_tokens"]), "--model", cfg["model"]]
+        try:
+            _run(cmd, opts, progress_paths=(report,))
+        except BaseException:
+            try:
+                _commit()  # keep the partial report: it says what failed
+            except Exception as e:  # noqa: BLE001
+                print(f"[gpucheck] commit after failure failed: {e}", flush=True)
+            raise
+        rep = json.loads(Path(report).read_text())
+        _finish(key, cfg, fp, passed=rep.get("passed"), failures=rep.get("failures"), warnings=rep.get("warnings"))
+    hold = float(opts.get("hold_min") or 0)
+    if hold > 0:
+        _hold(hold, hold_file)
+
+
 # -------------------------------------------------------------------------------------------------
 # Plan and orchestrator
 # -------------------------------------------------------------------------------------------------
@@ -439,6 +499,9 @@ def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, m
 def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The ordered steps of a stage, each {"fn", "kind", "key", "cfg"} (eval steps carry "arms" instead)."""
     hf_user, private = p["hf_user"], p["private"]
+    hold_min = float(p.get("hold_min") or 0)
+    if hold_min < 0 or (hold_min and stage != "gpucheck"):
+        raise SystemExit("--hold-min applies to --stage gpucheck only, and must be >= 0")
     # The generator digests make a finished data or eval step stale (refused, rerun with --force) when the
     # benchmark changes, instead of being skipped as done with problems from an older benchmark.
     data_cfg = {"n_train": 1200, "n_val": 150, "n_test": 150, "bench_sha": p["bench_sha"], "gen_sha": p["gen_sha"]}
@@ -478,6 +541,15 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
             raise SystemExit("--smoke-per-tier must be >= 1")
         return [_eval_step("base", ["off", "on"], [0], n, 4096, p["bench_sha"], prefix=f"smoke_n{n}_{GPU_TAG}",
                            kind="smoke")]
+    if stage == "gpucheck":
+        # Keyed by the code it checks (and the GPU type): a finished check is skipped until that code changes;
+        # `--force` reruns it. The plain `lock` key keeps two checks of one GPU type from running at once.
+        # With --hold-min the step always starts (a done check is skipped inside it, then the GPU call holds).
+        gpu = GPU_TAG.rstrip("_")
+        cfg = {"gpu": GPU, "model": BASE_MODEL, "max_new_tokens": 768, "code_sha": p["gpucheck_sha"]}
+        return [{"fn": "gpucheck", "kind": "gpucheck", "key": f"gpucheck-{gpu}-{p['gpucheck_sha']}",
+                 "lock": f"gpucheck-{gpu}", "cfg": cfg, "always_start": hold_min > 0,
+                 "extra_timeout_min": math.ceil(hold_min) + (2 if hold_min else 0)}]
     if stage == "data":
         return data
     if stage == "sft":
@@ -508,6 +580,7 @@ STEP_FUNCTIONS = {
     "grpo_rollouts": grpo_rollouts,
     "grpo_train": grpo_train,
     "publish": publish,
+    "gpucheck": gpucheck,
 }
 
 
@@ -521,7 +594,8 @@ def _is_done(key: str, cfg: Dict[str, Any]) -> bool:
 
 
 def _plan_keys(plan: List[Dict[str, Any]]) -> List[str]:
-    return [a["key"] for s in plan for a in s.get("arms", [])] + [s["key"] for s in plan if "key" in s]
+    return ([a["key"] for s in plan for a in s.get("arms", [])] + [s["key"] for s in plan if "key" in s]
+            + [s["lock"] for s in plan if "lock" in s])
 
 
 def _release_locks(keys: List[str], owner: str) -> None:
@@ -639,13 +713,14 @@ class _LockKeeper:
             self.child = call_id
             self._write()
 
-    def close(self) -> None:
-        """Stop the heartbeat and wait for it (a beat in flight finishes first), then release the locks."""
+    def close(self, release: bool = True) -> None:
+        """Stop the heartbeat and wait for it (a beat in flight finishes first), then optionally release the locks."""
         with self._mu:
             self._stop.set()
         if self._thread.is_alive():
             self._thread.join()
-        _release_locks(self.keys, self.owner)
+        if release:
+            _release_locks(self.keys, self.owner)
 
 
 def _run_step(fn: Any, args: Tuple[Any, ...], keeper: _LockKeeper) -> None:
@@ -665,14 +740,15 @@ def _run_step(fn: Any, args: Tuple[Any, ...], keeper: _LockKeeper) -> None:
     keeper.set_child(None)
 
 
-def _cancel_child(keeper: _LockKeeper) -> None:
-    if keeper.child:
-        print(f"[cancel] step call {keeper.child} still running; cancelling it", flush=True)
-        try:
-            modal.FunctionCall.from_id(keeper.child).cancel(terminate_containers=True)
-        except Exception as e:  # noqa: BLE001 - its own timeout still bounds it
-            print(f"[cancel] could not cancel {keeper.child}: {e}", flush=True)
-        _wait_stopped(keeper.child)  # cancellation is asynchronous: release the locks only once it has stopped
+def _cancel_child(keeper: _LockKeeper) -> bool:
+    if not keeper.child:
+        return True
+    print(f"[cancel] step call {keeper.child} still running; cancelling it", flush=True)
+    try:
+        modal.FunctionCall.from_id(keeper.child).cancel(terminate_containers=True)
+    except Exception as e:  # noqa: BLE001 - its own timeout still bounds it
+        print(f"[cancel] could not cancel {keeper.child}: {e}", flush=True)
+    return _wait_stopped(keeper.child)  # cancellation is asynchronous: release locks only once it has stopped
 
 
 def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[str, Any], owner: str) -> None:
@@ -683,7 +759,7 @@ def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[st
         _ensure_dirs()
         for step in plan:
             volume.reload()  # see markers committed by the step functions
-            timeout_min = int(opts["timeout_min"]) or TIMEOUT_MIN[step["kind"]]
+            timeout_min = (int(opts["timeout_min"]) or TIMEOUT_MIN[step["kind"]]) + int(step.get("extra_timeout_min", 0))
             fn = STEP_FUNCTIONS[step["fn"]].with_options(timeout=timeout_min * 60)
             if step["fn"] == "eval_arms":
                 todo = [a for a in step["arms"] if force or not _is_done(a["key"], a["cfg"])]
@@ -694,27 +770,30 @@ def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[st
                     print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min)", flush=True)
                     _run_step(fn, (todo, force, opts), keeper)
                 continue
-            if not force and _is_done(step["key"], step["cfg"]):
+            if not force and not step.get("always_start") and _is_done(step["key"], step["cfg"]):
                 print(f"[skip] {step['key']}: done", flush=True)
                 continue
             print(f"[run] {step['key']} (timeout {timeout_min} min)", flush=True)
             _run_step(fn, (step["key"], step["cfg"], force, opts), keeper)
         print(f"[stage {stage}] complete", flush=True)
     finally:
-        _cancel_child(keeper)  # never release the locks while a step call of ours may still write
-        keeper.close()
+        stopped = _cancel_child(keeper)  # never release the locks while a step call of ours may still write
+        keeper.close(release=stopped)
 
 
 def _cancel_chain(call_id: str) -> Tuple[List[str], List[str]]:
     """CLI `cancel`: cancel the step call(s) recorded in the orchestrator's locks, then the orchestrator, then
-    any step call it spawned in between, and only then release its locks. Returns (step calls, released keys)."""
+    any step call it spawned in between, and release its locks only once all step calls are confirmed stopped.
+    Returns (cancelled step calls, released keys)."""
     cancelled: List[str] = []
+    seen: List[str] = []
 
     def cancel_children() -> None:
         for cid in sorted({v["child"] for _, v in locks.items()
                            if isinstance(v, dict) and v.get("owner") == call_id and v.get("child")}):
-            if cid in cancelled:
+            if cid in seen:
                 continue
+            seen.append(cid)
             try:
                 modal.FunctionCall.from_id(cid).cancel(terminate_containers=True)
                 cancelled.append(cid)
@@ -722,11 +801,19 @@ def _cancel_chain(call_id: str) -> Tuple[List[str], List[str]]:
                 print(f"[cancel] could not cancel step call {cid}: {e}")
 
     cancel_children()
-    modal.FunctionCall.from_id(call_id).cancel()  # its `finally` also cancels its child and releases its locks
+    try:
+        modal.FunctionCall.from_id(call_id).cancel()  # its `finally` also cancels its child and releases its locks
+    except Exception as e:  # noqa: BLE001 - already finished/expired or unknown id; still clean up children/locks
+        print(f"[cancel] could not cancel orchestrator {call_id}: {e}")
     cancel_children()  # a step it spawned after the first read (it finishes recording the id before waiting)
-    for cid in cancelled:
-        _wait_stopped(cid)  # cancellation is asynchronous: release the locks only once the steps have stopped
+    all_stopped = True
+    for cid in seen:
+        if not _wait_stopped(cid):  # cancellation is asynchronous: release locks only once steps have stopped
+            all_stopped = False
     held = [k for k, v in locks.items() if isinstance(v, dict) and v.get("owner") == call_id]
+    if not all_stopped:
+        print(f"[cancel] keeping locks {held} because a step call could not be confirmed stopped")
+        return cancelled, []
     _release_locks(held, call_id)
     return cancelled, held
 
@@ -746,6 +833,10 @@ def orchestrate(stage: str, params: Dict[str, Any], force: bool, opts: Dict[str,
 # -------------------------------------------------------------------------------------------------
 
 
+GPUCHECK_FILES = ("gpu_selfcheck.py", "eval_inline_calc.py", "continuous_batching.py", "test_continuous_batching_torch.py",
+                  "graft_common.py", "calc_coprocessor.py", "calc_reward.py", "geo_bench.py", "run_state.py")
+
+
 def _code_shas(project_dir: Path) -> Dict[str, str]:
     def sha(name: str) -> str:
         return hashlib.sha256((project_dir / name).read_bytes()).hexdigest()[:16]
@@ -755,6 +846,8 @@ def _code_shas(project_dir: Path) -> Dict[str, str]:
         "grpo_yaml_sha": sha("grpo_mimo_9b.yaml"),
         "bench_sha": sha("geo_bench.py"),
         "gen_sha": sha("generate_dataset.py"),
+        # Everything the GPU self-check exercises: a change to any of it makes `--stage gpucheck` run again.
+        "gpucheck_sha": hashlib.sha256("".join(sha(n) for n in GPUCHECK_FILES).encode()).hexdigest()[:16],
     }
 
 
@@ -771,6 +864,7 @@ def _make_args(
     commit_min: float = 5.0,
     timeout_min: int = 0,
     batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
+    hold_min: float = 0.0,  # gpucheck only: keep the GPU call alive N minutes after the checks (cancel test)
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -781,8 +875,10 @@ def _make_args(
         "model_tag": model_tag,
         "smoke_per_tier": smoke_per_tier,
         "calib_per_tier": calib_per_tier,
+        "hold_min": hold_min,
     }
-    opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size}
+    opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
+            "hold_min": hold_min}
     plan = build_plan(stage, {**params, **_code_shas(LOCAL_PROJECT_DIR)})
     print(f"[plan] {stage} on {GPU} ({APP_NAME}): {[s.get('key') or [a['key'] for a in s['arms']] for s in plan]}",
           flush=True)
@@ -803,11 +899,12 @@ def main(
     commit_min: float = 5.0,
     timeout_min: int = 0,
     batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
+    hold_min: float = 0.0,
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
-                              stall_min, commit_min, timeout_min, batch_size)
+                              stall_min, commit_min, timeout_min, batch_size, hold_min)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)
