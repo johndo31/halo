@@ -670,6 +670,13 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
                  "requires": [{"key": "data", "cfg": data_cfg}]}]
     if stage == "grpo":
         return grpo(int(p["round_idx"]))
+    if stage == "quickeval":
+        # A first look at one model: both calculator arms, N problems per tier, one seed, full budget.
+        n = int(p.get("quick_per_tier") or 0)
+        if n < 1:
+            raise SystemExit("--quick-per-tier must be >= 1")
+        return [_eval_step(p["model_tag"], ["off", "on"], [0], n, 30000, p["bench_sha"], prefix=f"quick_n{n}_",
+                           kind="eval")]
     if stage == "eval":
         steps = [_eval_step("base", ["off", "on"], **full)]
         if p["model_tag"] != "base":
@@ -983,6 +990,7 @@ def _make_args(
     batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
     hold_min: float = 0.0,  # gpucheck only: keep the GPU call alive N minutes after the checks (cancel test)
     trial_steps: int = 50,  # sft-trial only: optimizer steps of the trial SFT run
+    quick_per_tier: int = 15,  # quickeval only: problems per tier (one seed, both calculator arms)
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -995,6 +1003,7 @@ def _make_args(
         "calib_per_tier": calib_per_tier,
         "hold_min": hold_min,
         "trial_steps": trial_steps,
+        "quick_per_tier": quick_per_tier,
     }
     opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
             "hold_min": hold_min}
@@ -1020,11 +1029,13 @@ def main(
     batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
     hold_min: float = 0.0,
     trial_steps: int = 50,
+    quick_per_tier: int = 15,
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
-                              stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps)
+                              stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps,
+                              quick_per_tier)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)
