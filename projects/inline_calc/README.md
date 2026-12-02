@@ -184,9 +184,13 @@ Launching a GPU type that is not deployed fails with a hint.
 **One run per step.** At start the orchestrator locks every step of its plan (Modal Dict `halo-inline-calc-locks`,
 shared by all GPU apps because they share the Volume) and refreshes the locks every minute. If another live call
 holds any of them (heartbeat under 10 minutes old), the new orchestrator refuses before starting anything, so a
-double launch never runs duplicate GPU work; wait for or cancel the first call. Locks are released when the
-orchestrator ends (also on failure or cancel); a lock whose heartbeat is older than 10 minutes is stale and taken
-over. A stage that overlaps a running one (for example `eval` during `all`) is refused too.
+double launch never runs duplicate GPU work; wait for or cancel the first call. Each lock also records the id of
+the GPU step call the orchestrator is waiting on. Locks are released when the orchestrator ends (also on failure or
+cancel), after it has cancelled a step call that is still running. `cancel` cancels the recorded step call
+(terminating its container), then the orchestrator, then any step call it started in between, and only then
+releases the locks; a step call whose cancel request fails is reported and still ends at its own timeout. A lock
+whose heartbeat is older than 10 minutes is stale and taken over, unless its recorded step call is still running.
+A stage that overlaps a running one (for example `eval` during `all`) is refused too.
 
 **Interactive (tied to this machine).** `modal run projects/inline_calc/run_modal.py --stage smoke ...` still works
 with the same flags, but it is an ephemeral app bound to this session: if the Mac sleeps, disconnects or the
@@ -218,7 +222,7 @@ modal app logs halo-inline-calc-rtxpro6000 --function-call fc-XXXX   # the orche
 modal volume ls halo-runs inline_calc/markers         # finished (*.done.json) and started steps
 modal volume ls halo-runs inline_calc/evals
 modal volume get halo-runs inline_calc/evals/base_on.json -   # summary so far ("complete": false while running)
-python projects/inline_calc/run_modal.py cancel fc-XXXX   # stop one chain (its GPU call goes with it); a rerun resumes
+python projects/inline_calc/run_modal.py cancel fc-XXXX   # stop its GPU step call, then the chain, then free its locks; a rerun resumes
 modal app stop halo-inline-calc-rtxpro6000            # stop everything in that app; undeploys it (deploy again to launch)
 ```
 

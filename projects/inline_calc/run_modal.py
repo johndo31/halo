@@ -12,7 +12,9 @@ Cost safety and restartability:
   cancels the orchestrator and then its GPU call when this machine sleeps. Use it only for quick interactive runs.
 - One orchestrator per step at a time: at start the orchestrator takes a lock (Modal Dict `halo-inline-calc-locks`)
   on every step key of its plan, refreshed every minute. If another live call holds one (heartbeat under 10 min
-  old), it refuses before starting anything; a lock whose heartbeat is older is stale and taken over.
+  old), it refuses before starting anything; a lock whose heartbeat is older is stale and taken over (unless the
+  step call it records is still running). Each GPU step is spawned and its call id recorded in the locks, so
+  `cancel` stops that step call before the orchestrator and releases the locks only after both.
 - Every child command runs under a stall watchdog: no output and no progress-file update for `--stall-min`
   minutes (default 15) kills it and fails the GPU function at once. Each step has its own timeout
   (TIMEOUT_MIN; `--timeout-min` overrides it for every step of the run).
@@ -32,7 +34,7 @@ Run from the repository root (README.md: resuming, monitoring), with the Python 
     python projects/inline_calc/run_modal.py launch --stage publish --model-tag grpo-r1 --hf-user Johndo3
     python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3
     python projects/inline_calc/run_modal.py status fc-XXXX     # running / finished / failed, plus held step locks
-    python projects/inline_calc/run_modal.py cancel fc-XXXX     # cancel the chain (and its GPU call)
+    python projects/inline_calc/run_modal.py cancel fc-XXXX     # cancel its GPU call, then the chain, then free locks
 Interactive, tied to this machine's session (same flags):
     modal run projects/inline_calc/run_modal.py --stage smoke
 """
@@ -159,6 +161,9 @@ locks = modal.Dict.from_name(LOCK_DICT_NAME, create_if_missing=True)
 
 
 def _ensure_dirs() -> None:
+    # A warm container reused for the next step keeps its old Volume snapshot; reload so this call sees the
+    # markers, rows and checkpoints committed since (nothing on the Volume is open at the start of a call).
+    volume.reload()
     for d in (f"{VOL}/hf/datasets", f"{VOL}/tmp", DATA, CKPT, EVALS, CONFIGS, MARKERS):
         Path(d).mkdir(parents=True, exist_ok=True)
 
@@ -531,7 +536,9 @@ def _release_locks(keys: List[str], owner: str) -> None:
 
 def _acquire_locks(keys: List[str], owner: str, stage: str) -> List[str]:
     """Lock every step key of the plan for `owner`, or raise without holding any. A lock is live while its
-    heartbeat is under LOCK_STALE_S old; an older one (its orchestrator died without releasing) is taken over."""
+    heartbeat is under LOCK_STALE_S old; an older one (its orchestrator died without releasing) is taken over.
+    Taking over a stale lock is pop-then-put: two launches racing for the same stale lock within milliseconds could
+    both win (Modal Dict has no compare-and-swap). Fresh locks are exclusive (put with skip_if_exists)."""
     held: List[str] = []
     try:
         for key in keys:
@@ -545,6 +552,11 @@ def _acquire_locks(keys: List[str], owner: str, stage: str) -> List[str]:
                         f"step {key} is already being run by {cur.get('owner')} (stage {cur.get('stage')}, "
                         f"{cur.get('app')}, heartbeat {age:.0f}s ago). Refusing to run it twice: wait for that call, "
                         f"or cancel it (`python {PROJECT}/run_modal.py cancel {cur.get('owner')}`).")
+                # The orchestrator died without releasing, but the GPU call it started may still be running.
+                if cur.get("child") and _call_running(cur["child"]):
+                    raise RuntimeError(
+                        f"step {key}: stale lock of {cur.get('owner')}, but its step call {cur['child']} is still "
+                        f"running. Refusing; cancel it (`python {PROJECT}/run_modal.py cancel {cur.get('owner')}`).")
                 print(f"[lock] {key}: taking over stale lock of {cur.get('owner')} (heartbeat {age:.0f}s ago)",
                       flush=True)
                 locks.pop(key, None)
@@ -557,29 +569,116 @@ def _acquire_locks(keys: List[str], owner: str, stage: str) -> List[str]:
     return held
 
 
-def _heartbeat(keys: List[str], owner: str, stop: threading.Event) -> None:
-    while not stop.wait(LOCK_HEARTBEAT_S):
-        for key in keys:
+# Errors of the Modal client itself (network, auth, service): the call's state is unknown, so callers treat it as
+# still running and refuse or keep waiting rather than risk two writers on the same files.
+_CLIENT_ERRORS: Tuple[type, ...] = tuple(
+    getattr(modal.exception, n) for n in ("ConnectionError", "AuthError", "ClientClosed", "InternalError",
+                                          "ServiceError", "ResourceExhaustedError") if hasattr(modal.exception, n))
+
+
+def _call_running(call_id: str) -> bool:
+    """True while a spawned call has no result yet, or when its state cannot be read (client error). A finished,
+    failed (its own exception), cancelled (RemoteError) or expired call is not running."""
+    try:
+        modal.FunctionCall.from_id(call_id).get(timeout=0)
+    except (TimeoutError, modal.exception.TimeoutError):
+        return True
+    except _CLIENT_ERRORS as e:
+        print(f"[lock] state of call {call_id} unknown ({type(e).__name__}); treating it as running", flush=True)
+        return True
+    except Exception:  # noqa: BLE001 - its own error, cancelled, expired or unknown id: not running
+        return False
+    return False
+
+
+def _wait_stopped(call_id: str, max_s: float = 180.0, poll_s: float = 5.0) -> bool:
+    """After a cancel, wait until the call no longer runs (bounded). Returns False if it still looks alive."""
+    deadline = time.time() + max_s
+    while _call_running(call_id):
+        if time.time() >= deadline:
+            print(f"[cancel] call {call_id} still looks alive after {max_s:.0f}s; its own timeout bounds it", flush=True)
+            return False
+        time.sleep(poll_s)
+    return True
+
+
+class _LockKeeper:
+    """An orchestrator's held step locks plus the id of the step call it is waiting on (`child`, recorded in every
+    lock entry so `cancel` can stop that GPU call). The heartbeat thread and the orchestrator write the entries
+    under one mutex, so a beat never overwrites a newer child id, and `close` joins the thread so no late beat
+    can re-create a lock after `release`."""
+
+    def __init__(self, keys: List[str], owner: str) -> None:
+        self.keys, self.owner = keys, owner
+        self.child: Optional[str] = None
+        self._mu = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._beat, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _write(self) -> None:  # caller holds self._mu
+        for key in self.keys:
             try:
                 cur = locks.get(key)
-                if isinstance(cur, dict) and cur.get("owner") == owner:
-                    locks.put(key, {**cur, "heartbeat_unix": time.time()})
+                if isinstance(cur, dict) and cur.get("owner") == self.owner:
+                    locks.put(key, {**cur, "heartbeat_unix": time.time(), "child": self.child})
             except Exception as e:  # noqa: BLE001 - retried on the next beat
-                print(f"[lock] heartbeat for {key} failed: {e}", flush=True)
+                print(f"[lock] update of {key} failed: {e}", flush=True)
+
+    def _beat(self) -> None:
+        while not self._stop.wait(LOCK_HEARTBEAT_S):
+            with self._mu:
+                if self._stop.is_set():
+                    return
+                self._write()
+
+    def set_child(self, call_id: Optional[str]) -> None:
+        with self._mu:
+            self.child = call_id
+            self._write()
+
+    def close(self) -> None:
+        """Stop the heartbeat and wait for it (a beat in flight finishes first), then release the locks."""
+        with self._mu:
+            self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        _release_locks(self.keys, self.owner)
 
 
-@app.function(image=image, cpu=0.25, volumes={VOL: volume}, timeout=ORCHESTRATOR_TIMEOUT_S)
-def orchestrate(stage: str, params: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
-    """Run a stage's steps in order. Finished steps are skipped here, so no GPU container starts for them; a step
-    that raises (stall, timeout, error) stops the chain. Refuses at once if another live call runs any of its steps."""
-    # Fingerprints come from the code in this image (what actually runs), not from the launching machine.
-    params = {**params, **_code_shas(Path(REPO) / PROJECT)}
-    plan = build_plan(stage, params)
-    owner = modal.current_function_call_id() or f"local-{os.getpid()}"
-    held = _acquire_locks(_plan_keys(plan), owner, stage)
-    print(f"[lock] {owner} holds {held}", flush=True)
-    stop = threading.Event()
-    threading.Thread(target=_heartbeat, args=(held, owner, stop), daemon=True).start()
+def _run_step(fn: Any, args: Tuple[Any, ...], keeper: _LockKeeper) -> None:
+    """Spawn one step call, record its id in the locks, and wait for it. If the wait ends with the step's own
+    error the call is over; if it is interrupted (the orchestrator cancelled), `keeper.child` stays set so the
+    caller cancels the still-running step before releasing the locks."""
+    child = fn.spawn(*args)
+    keeper.set_child(child.object_id)
+    try:
+        child.get()
+    except Exception:
+        # Usually the step's own failure (stall, timeout, error) and nothing runs any more. If the wait itself
+        # failed (client error) while the step still runs, keep its id so the caller cancels it before releasing.
+        if not _call_running(child.object_id):
+            keeper.set_child(None)
+        raise
+    keeper.set_child(None)
+
+
+def _cancel_child(keeper: _LockKeeper) -> None:
+    if keeper.child:
+        print(f"[cancel] step call {keeper.child} still running; cancelling it", flush=True)
+        try:
+            modal.FunctionCall.from_id(keeper.child).cancel(terminate_containers=True)
+        except Exception as e:  # noqa: BLE001 - its own timeout still bounds it
+            print(f"[cancel] could not cancel {keeper.child}: {e}", flush=True)
+        _wait_stopped(keeper.child)  # cancellation is asynchronous: release the locks only once it has stopped
+
+
+def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[str, Any], owner: str) -> None:
+    keeper = _LockKeeper(_acquire_locks(_plan_keys(plan), owner, stage), owner)
+    print(f"[lock] {owner} holds {keeper.keys}", flush=True)
+    keeper.start()
     try:
         _ensure_dirs()
         for step in plan:
@@ -593,17 +692,53 @@ def orchestrate(stage: str, params: Dict[str, Any], force: bool, opts: Dict[str,
                         print(f"[skip] {a['key']}: done", flush=True)
                 if todo:
                     print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min)", flush=True)
-                    fn.remote(todo, force, opts)
+                    _run_step(fn, (todo, force, opts), keeper)
                 continue
             if not force and _is_done(step["key"], step["cfg"]):
                 print(f"[skip] {step['key']}: done", flush=True)
                 continue
             print(f"[run] {step['key']} (timeout {timeout_min} min)", flush=True)
-            fn.remote(step["key"], step["cfg"], force, opts)
+            _run_step(fn, (step["key"], step["cfg"], force, opts), keeper)
         print(f"[stage {stage}] complete", flush=True)
     finally:
-        stop.set()
-        _release_locks(held, owner)
+        _cancel_child(keeper)  # never release the locks while a step call of ours may still write
+        keeper.close()
+
+
+def _cancel_chain(call_id: str) -> Tuple[List[str], List[str]]:
+    """CLI `cancel`: cancel the step call(s) recorded in the orchestrator's locks, then the orchestrator, then
+    any step call it spawned in between, and only then release its locks. Returns (step calls, released keys)."""
+    cancelled: List[str] = []
+
+    def cancel_children() -> None:
+        for cid in sorted({v["child"] for _, v in locks.items()
+                           if isinstance(v, dict) and v.get("owner") == call_id and v.get("child")}):
+            if cid in cancelled:
+                continue
+            try:
+                modal.FunctionCall.from_id(cid).cancel(terminate_containers=True)
+                cancelled.append(cid)
+            except Exception as e:  # noqa: BLE001 - reported; the step's own timeout still bounds it
+                print(f"[cancel] could not cancel step call {cid}: {e}")
+
+    cancel_children()
+    modal.FunctionCall.from_id(call_id).cancel()  # its `finally` also cancels its child and releases its locks
+    cancel_children()  # a step it spawned after the first read (it finishes recording the id before waiting)
+    for cid in cancelled:
+        _wait_stopped(cid)  # cancellation is asynchronous: release the locks only once the steps have stopped
+    held = [k for k, v in locks.items() if isinstance(v, dict) and v.get("owner") == call_id]
+    _release_locks(held, call_id)
+    return cancelled, held
+
+
+@app.function(image=image, cpu=0.25, volumes={VOL: volume}, timeout=ORCHESTRATOR_TIMEOUT_S)
+def orchestrate(stage: str, params: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """Run a stage's steps in order. Finished steps are skipped here, so no GPU container starts for them; a step
+    that raises (stall, timeout, error) stops the chain. Refuses at once if another live call runs any of its steps."""
+    # Fingerprints come from the code in this image (what actually runs), not from the launching machine.
+    params = {**params, **_code_shas(Path(REPO) / PROJECT)}
+    owner = modal.current_function_call_id() or f"local-{os.getpid()}"
+    _run_plan(stage, build_plan(stage, params), force, opts, owner)
 
 
 # -------------------------------------------------------------------------------------------------
@@ -693,7 +828,7 @@ def _cli() -> None:
         else:
             la.add_argument(flag, type=type(prm.default), default=prm.default, dest=name)
     for name, text in (("status", "state of a launched call, plus held step locks"),
-                       ("cancel", "cancel a launched call (its GPU call is cancelled with it)")):
+                       ("cancel", "cancel a launched call's running step call, then the call, then free its locks")):
         sub.add_parser(name, help=text).add_argument("call_id")
     a = ap.parse_args()
 
@@ -712,13 +847,11 @@ def _cli() -> None:
         print(f"  stop:   python {PROJECT}/run_modal.py cancel {cid}")
         return
 
-    call = modal.FunctionCall.from_id(a.call_id)
     if a.cmd == "cancel":
-        call.cancel()
-        held = [k for k, v in locks.items() if isinstance(v, dict) and v.get("owner") == a.call_id]
-        _release_locks(held, a.call_id)
-        print(f"[cancelled] {a.call_id}; released locks {held}")
+        children, held = _cancel_chain(a.call_id)
+        print(f"[cancelled] {a.call_id}; step calls cancelled {children}; released locks {held}")
         return
+    call = modal.FunctionCall.from_id(a.call_id)
     try:
         call.get(timeout=0)
         print(f"{a.call_id}: finished")
@@ -732,7 +865,7 @@ def _cli() -> None:
     for k, v in locks.items():
         if isinstance(v, dict):
             print(f"  lock {k}: {v.get('owner')} stage={v.get('stage')} {v.get('app')} "
-                  f"heartbeat {now - float(v.get('heartbeat_unix', 0)):.0f}s ago")
+                  f"heartbeat {now - float(v.get('heartbeat_unix', 0)):.0f}s ago step call {v.get('child') or '-'}")
 
 
 if __name__ == "__main__":

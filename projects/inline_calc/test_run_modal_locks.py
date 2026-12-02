@@ -1,0 +1,217 @@
+"""Lock and cancel bookkeeping of run_modal.py with fakes (no Modal calls). Needs the `modal` package importable."""
+
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+try:
+    import run_modal
+except ImportError as e:  # pragma: no cover - modal not installed in this interpreter
+    raise unittest.SkipTest(f"run_modal not importable: {e}")
+
+
+class FakeDict:
+    def __init__(self, log: List[str]) -> None:
+        self.d: Dict[str, Any] = {}
+        self.log = log
+        self.mu = threading.Lock()
+
+    def put(self, key: str, value: Any, skip_if_exists: bool = False) -> bool:
+        with self.mu:
+            if skip_if_exists and key in self.d:
+                return False
+            self.d[key] = value
+            return True
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self.mu:
+            return self.d.get(key, default)
+
+    def pop(self, key: str, default: Any = None) -> Any:
+        with self.mu:
+            self.log.append(f"release {key}")
+            return self.d.pop(key, default)
+
+    def items(self) -> List[Any]:
+        with self.mu:
+            return list(self.d.items())
+
+
+class FakeCall:
+    """A spawned call: `running` until finished; `cancel` is logged."""
+
+    registry: Dict[str, "FakeCall"] = {}
+
+    def __init__(self, cid: str, log: List[str], on_get: Any = None) -> None:
+        self.object_id, self.log, self.on_get = cid, log, on_get
+        self.running = True
+        FakeCall.registry[cid] = self
+
+    def get(self, timeout: Optional[float] = None) -> Any:
+        if timeout == 0:
+            if self.running:
+                raise TimeoutError
+            return None
+        if self.on_get:
+            self.on_get(self)
+        self.running = False
+        return None
+
+    def cancel(self, terminate_containers: bool = False) -> None:
+        self.log.append(f"cancel {self.object_id} terminate={terminate_containers}")
+        self.running = False
+
+
+class FakeFunctionCall:
+    @staticmethod
+    def from_id(cid: str) -> FakeCall:
+        return FakeCall.registry[cid]
+
+
+class FakeFn:
+    def __init__(self, log: List[str], on_get: Any = None) -> None:
+        self.log, self.on_get, self.n = log, on_get, 0
+
+    def with_options(self, **_: Any) -> "FakeFn":
+        return self
+
+    def spawn(self, *args: Any) -> FakeCall:
+        self.n += 1
+        self.log.append(f"spawn child-{self.n}")
+        return FakeCall(f"child-{self.n}", self.log, self.on_get)
+
+
+PLAN = [{"fn": "prep_data", "kind": "data", "key": "a", "cfg": {}},
+        {"fn": "prep_data", "kind": "data", "key": "b", "cfg": {}}]
+OPTS = {"timeout_min": 0}
+
+
+class LockCancelTest(unittest.TestCase):
+    def setUp(self) -> None:
+        FakeCall.registry = {}
+        self.log: List[str] = []
+        self.locks = FakeDict(self.log)
+        patches = [
+            mock.patch.object(run_modal, "locks", self.locks),
+            mock.patch.object(run_modal.modal, "FunctionCall", FakeFunctionCall),
+            mock.patch.object(run_modal, "volume", mock.Mock()),
+            mock.patch.object(run_modal, "_ensure_dirs", lambda: None),
+            mock.patch.object(run_modal, "_is_done", lambda key, cfg: False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _run(self, fn: FakeFn) -> None:
+        with mock.patch.dict(run_modal.STEP_FUNCTIONS, {"prep_data": fn}):
+            run_modal._run_plan("data", PLAN, False, OPTS, "orch-1")
+
+    def test_child_recorded_while_waiting_and_locks_released(self) -> None:
+        seen: List[Any] = []
+        fn = FakeFn(self.log, on_get=lambda c: seen.append({k: v.get("child") for k, v in self.locks.items()}))
+        self._run(fn)
+        self.assertEqual(seen, [{"a": "child-1", "b": "child-1"}, {"a": "child-2", "b": "child-2"}])
+        self.assertEqual(self.locks.d, {})
+        self.assertFalse(any(e.startswith("cancel") for e in self.log))
+
+    def test_interrupted_wait_cancels_child_before_release(self) -> None:
+        def interrupt(call: FakeCall) -> None:
+            raise KeyboardInterrupt  # stands in for modal's InputCancellation (also a BaseException)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(FakeFn(self.log, on_get=interrupt))
+        cancel_at = self.log.index("cancel child-1 terminate=True")
+        release_at = min(i for i, e in enumerate(self.log) if e.startswith("release"))
+        self.assertLess(cancel_at, release_at)
+        self.assertEqual(self.locks.d, {})
+
+    def test_step_error_stops_chain_without_cancel(self) -> None:
+        def fail(call: FakeCall) -> None:
+            call.running = False
+            raise RuntimeError("stall")
+
+        with self.assertRaises(RuntimeError):
+            self._run(FakeFn(self.log, on_get=fail))
+        self.assertNotIn("spawn child-2", self.log)
+        self.assertFalse(any(e.startswith("cancel") for e in self.log))
+        self.assertEqual(self.locks.d, {})
+
+    def test_cli_cancel_order(self) -> None:
+        now = time.time()
+        for k in ("a", "b"):
+            self.locks.put(k, {"owner": "orch-1", "heartbeat_unix": now, "child": "child-1"})
+        self.locks.put("other", {"owner": "orch-2", "heartbeat_unix": now, "child": "child-9"})
+        FakeCall("child-1", self.log)
+        orch = FakeCall("orch-1", self.log)
+
+        def orch_cancel(terminate_containers: bool = False) -> None:
+            # Race: the orchestrator had already spawned the next step before seeing the cancel.
+            self.log.append("cancel orch-1")
+            FakeCall("child-2", self.log)
+            for k in ("a", "b"):
+                self.locks.put(k, {**self.locks.get(k), "child": "child-2"})
+
+        orch.cancel = orch_cancel  # type: ignore[method-assign]
+        children, held = run_modal._cancel_chain("orch-1")
+        self.assertEqual(children, ["child-1", "child-2"])
+        self.assertEqual(sorted(held), ["a", "b"])
+        order = [e for e in self.log if e.startswith(("cancel", "release"))]
+        self.assertEqual(order[:3], ["cancel child-1 terminate=True", "cancel orch-1", "cancel child-2 terminate=True"])
+        self.assertEqual(set(self.locks.d), {"other"})
+
+    def test_stale_lock_with_running_child_is_refused(self) -> None:
+        old = time.time() - run_modal.LOCK_STALE_S - 5
+        self.locks.put("a", {"owner": "dead", "heartbeat_unix": old, "child": "child-x"})
+        FakeCall("child-x", self.log)
+        with self.assertRaisesRegex(RuntimeError, "still running"):
+            run_modal._acquire_locks(["a"], "orch-1", "data")
+        FakeCall.registry["child-x"].running = False
+        self.assertEqual(run_modal._acquire_locks(["a"], "orch-1", "data"), ["a"])
+        self.assertEqual(self.locks.get("a")["owner"], "orch-1")
+
+    def test_no_heartbeat_after_close(self) -> None:
+        with mock.patch.object(run_modal, "LOCK_HEARTBEAT_S", 0.01):
+            keeper = run_modal._LockKeeper(run_modal._acquire_locks(["a"], "orch-1", "data"), "orch-1")
+            keeper.start()
+            time.sleep(0.05)
+            keeper.close()
+            self.assertFalse(keeper._thread.is_alive())
+            time.sleep(0.05)
+        self.assertEqual(self.locks.d, {})
+
+
+    def test_client_error_means_unknown_so_running(self) -> None:
+        call = FakeCall("child-u", self.log)
+
+        def boom(timeout: Optional[float] = None) -> Any:
+            raise run_modal.modal.exception.ConnectionError("network down")
+
+        call.get = boom  # type: ignore[method-assign]
+        self.assertTrue(run_modal._call_running("child-u"))
+
+    def test_wait_failure_with_step_still_running_cancels_it(self) -> None:
+        def lose_connection(call: FakeCall) -> None:
+            raise run_modal.modal.exception.ConnectionError("lost while waiting")  # step keeps running
+
+        with self.assertRaises(run_modal.modal.exception.ConnectionError):
+            self._run(FakeFn(self.log, on_get=lose_connection))
+        cancel_at = self.log.index("cancel child-1 terminate=True")
+        release_at = min(i for i, e in enumerate(self.log) if e.startswith("release"))
+        self.assertLess(cancel_at, release_at)
+        self.assertEqual(self.locks.d, {})
+
+    def test_wait_stopped_is_bounded(self) -> None:
+        FakeCall("child-z", self.log)  # never stops
+        t0 = time.time()
+        self.assertFalse(run_modal._wait_stopped("child-z", max_s=0.05, poll_s=0.01))
+        self.assertLess(time.time() - t0, 1.0)
+        FakeCall.registry["child-z"].running = False
+        self.assertTrue(run_modal._wait_stopped("child-z", max_s=0.05, poll_s=0.01))
+
+
+if __name__ == "__main__":
+    unittest.main()
