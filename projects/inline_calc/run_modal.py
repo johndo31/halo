@@ -80,6 +80,7 @@ TIMEOUT_MIN: Dict[str, int] = {
     "data": 30,
     "upload": 60,
     "smoke": 45,  # base model, both arms, 2 problems per tier, 4k tokens
+    "calib": 150,  # base model, both arms, N problems per tier, no practical token cap
     "eval": 240,  # one model, both calculator arms, 3 seeds x 150 problems at up to 16k tokens
     "sft": 240,  # SFT + merge
     "rollouts": 360,  # 450 prompts x 8 generations at up to 8k tokens
@@ -431,6 +432,14 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         return steps
 
     full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 16384, "bench_sha": p["bench_sha"]}
+    if stage == "calib":
+        # Difficulty calibration on the base model before any training; budget near the full context so the
+        # cap does not decide the score (finish rate and lengths are reported per problem).
+        n = int(p["calib_per_tier"])
+        if n < 1:
+            raise SystemExit("--calib-per-tier must be >= 1")
+        return [_eval_step("base", ["off", "on"], [0], n, 30000, p["bench_sha"], prefix=f"calib_n{n}_{GPU_TAG}",
+                           kind="calib")]
     if stage == "smoke":
         n = int(p["smoke_per_tier"])
         if n < 1:
@@ -511,6 +520,7 @@ def main(
     round_idx: int = 1,
     model_tag: str = "grpo-r1",
     smoke_per_tier: int = 2,
+    calib_per_tier: int = 10,
     force: bool = False,
     public: bool = False,
     stall_min: float = 15.0,
@@ -524,6 +534,7 @@ def main(
         "round_idx": round_idx,
         "model_tag": model_tag,
         "smoke_per_tier": smoke_per_tier,
+        "calib_per_tier": calib_per_tier,
         "sft_yaml_sha": _local_sha("sft_mimo_9b.yaml"),
         "grpo_yaml_sha": _local_sha("grpo_mimo_9b.yaml"),
         "bench_sha": _local_sha("geo_bench.py"),
