@@ -122,7 +122,7 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
 
 - The test split (150 problems, 50 per tier) is generated in-process; no data file is read.
 - Sampling: temperature 0.6, top_p 0.95, top_k 20 (Qwen's thinking settings), seeds 0 1 2 (`--seed N` runs one).
-- Budget: `--max-new-tokens 16384`. The report includes `hit_limit_rate`, so a cap that decides scores is visible.
+- Budget: `--max-new-tokens 30000` (near the full context, so no cap decides the score). The report includes `hit_limit_rate`, so a cap that decides scores is visible.
 - Reported per seed and as mean/std: `accuracy`, `answer_format_ok_rate`, `finished_rate`, `hit_limit_rate`,
   `mean_think_tokens`, `tokens_per_correct` (all generated tokens / correct answers), `sampled_tokens_per_correct`
   (without injected tokens), `recheck_rate`, `calc_fires`, `calc_fires_per_problem` and
@@ -160,8 +160,8 @@ GPU: RTX PRO 6000 (96 GB; `hardware: RTX 6000 PRO` in `competition/submission.ya
 problems it generated about 180 tokens/s against about 133 on a B200, at $3.39/h against $7.49/h on Modal.
 Runtime estimate for a full arm (not measured yet): continuous batching with 32 slots on the RTX PRO 6000
 (75 on a B200; table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`). The KV cache costs about
-0.6 GB per sequence at 16k tokens, so batch 32 needs about 40 GB with the weights. The base model thinks
-long, so a batch runs close to the 16k cap: roughly 30 to 60 minutes per seed, about 1.5 to 3 hours per base
+about 1 GB per sequence at 30k tokens, so batch 32 needs about 50 GB with the weights. The base model thinks
+long (up to the 30k budget): roughly 30 to 60 minutes per seed, about 1.5 to 3 hours per base
 arm for three seeds. A trained model that thinks in a few hundred tokens should take minutes per arm. Smoke
 results and markers carry the GPU type in their names (`smoke_n2_rtxpro6000_base_on`).
 
@@ -249,7 +249,10 @@ config fingerprint), evaluation and rollouts continue from the saved rows, and S
 newest complete `checkpoint-N` (the launcher always passes `--resume_from_checkpoint=true`; the configs save
 every 35 / 10 steps, keep 2 checkpoints, and save optimizer state for an exact resume). A step whose settings
 changed since it started or finished is refused; `--force` discards that stage's outputs and redoes it (use it
-with a single `--stage`, not with `all`).
+with a single `--stage`, not with `all`). Eval and rollout steps (and `sft-trial`, which embeds its mini eval) also
+fingerprint the eval protocol (`EVAL_PROTOCOL` in `eval_loop.py`) and the calculator repeat guard, so a step
+finished under an older protocol (e.g. v3 `calib`/`smoke` markers) is refused, not skipped as done: rerun it with
+`--force`.
 
 **Cost safety.** A child command with no output and no progress-file update for `--stall-min` minutes (default
 15; generation prints a heartbeat every minute, training logs every few steps) is killed and its GPU function
@@ -310,3 +313,7 @@ python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order,
   model does write parseable expressions, often in the visible answer after an empty `<think></think>`.
 - The benchmark is synthetic and narrow (AABB geometry, closed-form arithmetic); gains here say nothing about
   general reasoning.
+- **Batched generation is tied to the transformers version.** The continuous-batching backend (merging and
+  evicting rows of the running KV cache) is verified with transformers 5.24.1, the version in the Halo image, and
+  breaks with the cache API of 5.25. Outside that image, pin `transformers==5.24.1` (or check the version) and run
+  `--stage gpucheck` before trusting results.

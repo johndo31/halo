@@ -601,7 +601,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--split", choices=("train", "val", "test"), default="test")
     ap.add_argument("--per-tier", type=int, default=DEFAULT_PER_TIER, help="Problems per tier (3 tiers).")
     ap.add_argument("--limit", type=int, default=None, help="Smoke test: keep the first N problems of each tier.")
-    ap.add_argument("--max-new-tokens", type=int, default=16384)
+    ap.add_argument("--max-new-tokens", type=int, default=30000)
     ap.add_argument(
         "--batch-size",
         type=int,

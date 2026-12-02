@@ -21,7 +21,9 @@ Cost safety and restartability:
 - Results are appended and fsynced per problem / rollout group, the Volume is committed every `--commit-min`
   minutes and at the end of each command, training resumes from its newest complete checkpoint, and every
   step writes a DONE marker with its config fingerprint. Rerunning a command resumes where it stopped; a
-  finished step is a no-op unless `--force`; a changed config is refused instead of mixed.
+  finished step is a no-op unless `--force`; a changed config is refused instead of mixed. Eval and rollout
+  configs carry the eval protocol (eval_loop.EVAL_PROTOCOL) and the calculator repeat guard, so a step finished
+  under an older protocol is refused (rerun it with `--force`), never skipped as done.
 
 Run from the repository root (README.md: resuming, monitoring), with the Python that has `modal` installed:
     modal deploy projects/inline_calc/run_modal.py              # after every code change; bakes in INLINE_CALC_GPU
@@ -73,6 +75,8 @@ from run_state import (  # noqa: E402
     stage_status,
     summarize_training_dir,
 )
+from eval_loop import EVAL_PROTOCOL  # noqa: E402 - pure Python; on PYTHONPATH in the image
+from graft_common import DEFAULT_CALC_REPEAT_LIMIT  # noqa: E402
 
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
 REPO = "/workspace"  # the Halo checkout inside the image
@@ -345,6 +349,7 @@ def _eval_arm(arm: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> Optiona
     if fp is not None:
         cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", _model_dir(cfg["model_tag"]),
                "--calc", cfg["calc"], "--seeds", *[str(s) for s in cfg["seeds"]],
+               *_calc_guard_args(cfg),
                "--max-new-tokens", str(cfg["max_new_tokens"]),
                "--batch-size", str(_batch_size(opts)),
                "--out-json", f"{stem}.json", "--out-preds", f"{stem}.jsonl"]
@@ -440,7 +445,7 @@ def grpo_rollouts(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, An
     cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", init, "--calc", "on", "--split", "train",
            "--per-tier", str(cfg["per_tier"]), "--num-generations", str(cfg["num_generations"]),
            "--max-new-tokens", str(cfg["max_new_tokens"]), "--seeds", str(cfg["seed"]),
-           "--batch-size", str(_batch_size(opts)), "--dump-offline-grpo", rollouts]
+           "--batch-size", str(_batch_size(opts)), "--dump-offline-grpo", rollouts, *_calc_guard_args(cfg)]
     if force:
         cmd.append("--restart")
     _run(cmd, opts, progress_paths=(str(Path(rollouts).with_suffix(".progress.jsonl")),))
@@ -563,12 +568,29 @@ def _gpucheck_step(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, A
 # -------------------------------------------------------------------------------------------------
 
 
+def _protocol_cfg(calc: str, repeat_limit: int = DEFAULT_CALC_REPEAT_LIMIT) -> Dict[str, Any]:
+    """What decides an eval or rollout row besides the step's own settings: the eval protocol and, for a calculator
+    arm, the repeat guard (off-arm rows do not depend on it, as in eval_inline_calc.run_config). Part of the step
+    config, so a DONE marker written under another protocol or guard no longer matches: the step is refused
+    (rerun with `--force`) instead of being skipped as done."""
+    on = calc != "off"
+    return {"eval_protocol": EVAL_PROTOCOL,
+            "calc_repeat_guard": (repeat_limit > 0) if on else None,
+            "calc_repeat_limit": repeat_limit if on else None}
+
+
+def _calc_guard_args(cfg: Dict[str, Any]) -> List[str]:
+    """Pass the repeat limit the step config records, so the run cannot differ from its fingerprint."""
+    limit = cfg.get("calc_repeat_limit")
+    return [] if limit is None else ["--calc-repeat-limit", str(limit)]
+
+
 def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, max_new_tokens: int, bench_sha: str,
                prefix: str = "", kind: str = "eval") -> Dict[str, Any]:
     arms = []
     for calc in calcs:
         cfg = {"model_tag": model_tag, "calc": calc, "seeds": seeds, "limit": limit, "max_new_tokens": max_new_tokens,
-               "bench_sha": bench_sha}
+               "bench_sha": bench_sha, **_protocol_cfg(calc)}
         stem = f"{prefix}{model_tag}_{calc}"
         arms.append({"key": f"{kind}-{stem}", "cfg": cfg, "stem": stem})
     return {"fn": "eval_arms", "kind": kind, "arms": arms}
@@ -593,7 +615,8 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     def grpo(r: int) -> List[Dict[str, Any]]:
         init_tag = "sft" if r == 1 else f"grpo-r{r - 1}"
         roll = {"round_idx": r, "init_tag": init_tag, "per_tier": 150, "num_generations": 8, "max_new_tokens": 8192,
-                "seed": 100 + r, "rollouts": f"{DATA}/offline_grpo_r{r}.jsonl", "bench_sha": p["bench_sha"]}
+                "seed": 100 + r, "rollouts": f"{DATA}/offline_grpo_r{r}.jsonl", "bench_sha": p["bench_sha"],
+                **_protocol_cfg("on")}
         steps = [{"fn": "grpo_rollouts", "kind": "rollouts", "key": f"rollouts-r{r}", "cfg": roll}]
         if hf_user:
             steps.append({"fn": "upload_file", "kind": "upload", "key": f"upload-grpo-r{r}-{hf_user}",
@@ -604,7 +627,7 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
                               "rollout_cfg": roll, "yaml_sha": p["grpo_yaml_sha"]}})
         return steps
 
-    full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 16384, "bench_sha": p["bench_sha"]}
+    full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 30000, "bench_sha": p["bench_sha"]}  # near the full context: no cap decides the score
     if stage == "calib":
         # Difficulty calibration on the base model before any training; budget near the full context so the
         # cap does not decide the score (finish rate and lengths are reported per problem).

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
@@ -298,6 +301,70 @@ class LockCancelTest(unittest.TestCase):
         self.assertLess(time.time() - t0, 1.0)
         FakeCall.registry["child-z"].running = False
         self.assertTrue(run_modal._wait_stopped("child-z", max_s=0.05, poll_s=0.01))
+
+
+class ProtocolMarkerTest(unittest.TestCase):
+    """A DONE marker written under an older eval protocol (v3: no protocol or repeat-guard fields) must not count
+    as done for today's config: it is refused with a pointer to --force, never skipped."""
+
+    BASE = {"hf_user": "", "private": True, "smoke_per_tier": 2, "calib_per_tier": 10, "trial_steps": 50,
+            "round_idx": 1, "model_tag": "grpo-r1", "bench_sha": "x", "gen_sha": "y", "sft_yaml_sha": "s",
+            "grpo_yaml_sha": "g", "gpucheck_sha": "c"}
+
+    def setUp(self) -> None:
+        self.markers = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.markers, True)
+        p = mock.patch.object(run_modal, "MARKERS", str(self.markers))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _arms(self, stage: str) -> List[Dict[str, Any]]:
+        return [a for s in run_modal.build_plan(stage, self.BASE) for a in s.get("arms", [])]
+
+    def test_eval_and_rollout_configs_carry_protocol_and_guard(self) -> None:
+        for stage in ("calib", "smoke", "sft-trial", "eval", "all"):
+            arms = self._arms(stage)
+            self.assertTrue(arms, stage)
+            for a in arms:
+                self.assertEqual(a["cfg"]["eval_protocol"], run_modal.EVAL_PROTOCOL)
+                on = a["cfg"]["calc"] != "off"
+                self.assertEqual(a["cfg"]["calc_repeat_limit"],
+                                 run_modal.DEFAULT_CALC_REPEAT_LIMIT if on else None)
+                self.assertEqual(a["cfg"]["calc_repeat_guard"],
+                                 (run_modal.DEFAULT_CALC_REPEAT_LIMIT > 0) if on else None)
+        (trial,) = run_modal.build_plan("sft-trial", self.BASE)
+        self.assertEqual(trial["cfg"]["eval_arms"], trial["arms"])  # the trial marker changes with them
+        roll = next(s for s in run_modal.build_plan("grpo", self.BASE) if s["fn"] == "grpo_rollouts")["cfg"]
+        self.assertEqual((roll["eval_protocol"], roll["calc_repeat_limit"], roll["calc_repeat_guard"]),
+                         (run_modal.EVAL_PROTOCOL, run_modal.DEFAULT_CALC_REPEAT_LIMIT,
+                          run_modal.DEFAULT_CALC_REPEAT_LIMIT > 0))
+        self.assertEqual(run_modal._calc_guard_args(roll),
+                         ["--calc-repeat-limit", str(run_modal.DEFAULT_CALC_REPEAT_LIMIT)])
+        off = next(a for a in self._arms("smoke") if a["cfg"]["calc"] == "off")
+        self.assertEqual(run_modal._calc_guard_args(off["cfg"]), [])
+
+    def test_v3_marker_is_not_done_for_v4_config(self) -> None:
+        for stage in ("calib", "smoke"):
+            for arm in self._arms(stage):
+                key, cfg = arm["key"], arm["cfg"]
+                v3 = {k: v for k, v in cfg.items() if k not in ("eval_protocol", "calc_repeat_guard",
+                                                                  "calc_repeat_limit")}
+                run_modal.finish_stage(self.markers, key, run_modal.config_fingerprint(v3), v3)
+                with self.assertRaisesRegex(run_modal.ConfigMismatchError, "--force"):
+                    run_modal._is_done(key, cfg)
+                with self.assertRaisesRegex(run_modal.ConfigMismatchError, "--force"):
+                    run_modal._begin(key, cfg, force=False)
+        # A marker from this protocol is done; bumping the protocol or the guard makes it stale again.
+        arm = self._arms("smoke")[1]
+        run_modal.clear_stage(self.markers, arm["key"])
+        run_modal.finish_stage(self.markers, arm["key"], run_modal.config_fingerprint(arm["cfg"]), arm["cfg"])
+        self.assertTrue(run_modal._is_done(arm["key"], arm["cfg"]))
+        with mock.patch.object(run_modal, "EVAL_PROTOCOL", "inline-calc-eval-v5"):
+            newer = self._arms("smoke")[1]["cfg"]
+        no_guard = {**arm["cfg"], **run_modal._protocol_cfg("on", 0)}
+        for cfg in (newer, no_guard):
+            with self.assertRaises(run_modal.ConfigMismatchError):
+                run_modal._is_done(arm["key"], cfg)
 
 
 if __name__ == "__main__":
