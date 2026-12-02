@@ -16,11 +16,15 @@ Every job has its own token budget (staggered fractions of --max-new-tokens): a 
 if it had ended, so rows end at different steps and each refill merges a fresh prefill into a running cache (the
 path a real eval takes when sequences end at their EOS). Comparisons cover each problem's budget.
 
-Any divergence before 16 tokens fails (positions, masks, cache merge). Later divergences in (c) and (d) are
-reported, and in (b) after 64 tokens, as bf16 batching noise. At each first divergence of a greedy comparison the
-report gives both runs' top-2 logit margin at that token (a near tie, see `is_near_tie`, means a bf16 rounding
-difference can flip the argmax: noise; a large margin means the runs computed different things: a bug) and how the
-row entered its batch (with the first rows, or admitted mid-run into a running cache, with that cache's length).
+A divergence before 16 tokens (any comparison) or 64 tokens (b) fails (positions, masks, cache merge) when the top-2
+logit margin at that token is clear in both runs; if either run has a near tie there (see `is_near_tie`: a bf16
+rounding difference from another batch composition can flip the argmax) it is a "bf16 tie" warning, and without
+recorded margins (sampled runs) it fails. Later divergences are reported as bf16 batching noise. The report gives,
+at each first divergence, both runs' margins and how the row entered its batch (with the first rows, or admitted
+mid-run into a running cache, with that cache's length). Per comparison an aggregate (`aggregate`) checks that the
+runs do not differ systematically: mean absolute generated-length difference, problems where only one run stopped
+by EOS, and (if records carry `correct`) correctness disagreements; it warns, and fails only together with a
+clear-margin early divergence.
 Writes a JSON report (rewritten after each section) and exits non-zero on failure.
 
     python projects/inline_calc/gpu_selfcheck.py --out /tmp/gpucheck.json
@@ -48,6 +52,8 @@ STRICT_PREFIX = 64  # (b): no divergence allowed within this many tokens
 GREEDY_BUDGET_FRACTIONS = (1.0, 0.6, 0.85, 0.7, 0.95, 0.75)  # per problem, in record order
 SAMPLED_BUDGET_FRACTIONS = (1.0, 0.6, 0.8)
 NEAR_TIE_LOGIT = 0.1  # top-2 logit margin up to which a flipped argmax is plausible bf16 noise
+AGG_LEN_FRAC = 0.1  # aggregate: warn if the mean |length difference| exceeds this fraction of the mean length
+AGG_SHARE = 1 / 3  # aggregate: warn if EOS stops (or correctness) disagree on more than this share of problems
 
 
 # =============================================================================
@@ -89,12 +95,13 @@ def margin_at(details: Optional[Mapping[Hashable, Mapping[str, Any]]], key: Hash
 
 
 def tie_verdict(ma: Optional[Mapping[str, Any]], mb: Optional[Mapping[str, Any]]) -> str:
-    """near_tie: every recorded margin at the divergence is a near tie (bf16 noise); large_margin: one is not (a
-    real difference in what the runs computed); unknown: no margins recorded."""
+    """near_tie: a recorded margin at the divergence is a near tie in either run (bf16 noise can flip that run's
+    argmax); large_margin: every recorded margin is clear (the runs computed different things); unknown: no
+    margins recorded."""
     known = [m for m in (ma, mb) if m is not None]
     if not known:
         return "unknown"
-    return "near_tie" if all(m["near_tie"] for m in known) else "large_margin"
+    return "near_tie" if any(m["near_tie"] for m in known) else "large_margin"
 
 
 def describe_admission(info: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -103,6 +110,46 @@ def describe_admission(info: Optional[Mapping[str, Any]]) -> Optional[str]:
     if info["admitted"] == "mid_run":
         return f"admitted mid-run (cache {info.get('cache_len')} cols, {info.get('running_rows')} rows running)"
     return {"start": "admitted with the first rows"}.get(info["admitted"], str(info["admitted"]))
+
+
+def aggregate_diff(keys: Sequence[Hashable], a: Mapping[Hashable, Sequence[int]],
+                   b: Mapping[Hashable, Sequence[int]], details_a: Optional[Mapping[Hashable, Mapping[str, Any]]],
+                   details_b: Optional[Mapping[Hashable, Mapping[str, Any]]]) -> Dict[str, Any]:
+    """Do two runs differ systematically over `keys`? Mean (b - a) and mean absolute generated-length difference,
+    problems where only one run stopped by EOS (details' "stopped_by", where both record it) and, where both
+    record "correct", correctness disagreements. `flagged` lists the thresholds exceeded."""
+    da, db = details_a or {}, details_b or {}
+    n = len(keys)
+    diffs = [len(b[k]) - len(a[k]) for k in keys]
+    mean_len = sum(len(a[k]) + len(b[k]) for k in keys) / (2 * n) if n else 0.0
+    eos_pairs = [(da.get(k, {}).get("stopped_by"), db.get(k, {}).get("stopped_by")) for k in keys]
+    eos_pairs = [(x == "eos", y == "eos") for x, y in eos_pairs if x is not None and y is not None]
+    corr = [(da[k]["correct"], db[k]["correct"]) for k in keys
+            if da.get(k, {}).get("correct") is not None and db.get(k, {}).get("correct") is not None]
+    out: Dict[str, Any] = {
+        "problems": n,
+        "mean_len_diff": round(sum(diffs) / n, 2) if n else 0.0,
+        "mean_abs_len_diff": round(sum(map(abs, diffs)) / n, 2) if n else 0.0,
+        "mean_len": round(mean_len, 1),
+        "eos_compared": len(eos_pairs),
+        "eos_only_a": sum(x and not y for x, y in eos_pairs),
+        "eos_only_b": sum(y and not x for x, y in eos_pairs),
+    }
+    if corr:
+        out.update({"correct_compared": len(corr), "correct_a": sum(map(bool, (x for x, _ in corr))),
+                    "correct_b": sum(map(bool, (y for _, y in corr))),
+                    "correct_disagree": sum(bool(x) != bool(y) for x, y in corr)})
+    flagged: List[str] = []
+    if n and out["mean_abs_len_diff"] > AGG_LEN_FRAC * mean_len:
+        flagged.append(f"mean |length difference| {out['mean_abs_len_diff']} > {AGG_LEN_FRAC:.0%} of mean length "
+                       f"{out['mean_len']}")
+    eos_mismatch = out["eos_only_a"] + out["eos_only_b"]
+    if eos_pairs and eos_mismatch > AGG_SHARE * len(eos_pairs):
+        flagged.append(f"only one run stopped by EOS in {eos_mismatch}/{len(eos_pairs)} problems")
+    if corr and out["correct_disagree"] > AGG_SHARE * len(corr):
+        flagged.append(f"correctness differs in {out['correct_disagree']}/{len(corr)} problems")
+    out["flagged"] = flagged
+    return out
 
 
 def classify(idx: Optional[int]) -> str:
@@ -126,15 +173,18 @@ def compare_runs(
     details_b: Optional[Mapping[Hashable, Mapping[str, Any]]] = None,
     labels: Tuple[str, str] = ("a", "b"),
 ) -> Tuple[Dict[str, Any], List[str], List[str]]:
-    """Per-problem first divergence of `b` from `a` (same keys). A divergence before `fail_before` fails, one before
-    EARLY_BUG is labelled a likely bug (unless both runs' margins say near tie), one before STRICT_PREFIX (but
-    allowed) warns, later ones are only reported. With `prompt_tokens`, each problem's prompt length is recorded and
+    """Per-problem first divergence of `b` from `a` (same keys). A divergence before `fail_before` fails (one before
+    EARLY_BUG labelled a likely bug) unless either run's margin there is a near tie: then it is a "bf16 tie"
+    warning. One before STRICT_PREFIX (but allowed) warns, later ones are only reported. The summary's `aggregate`
+    (see `aggregate_diff`) warns on systematic length/EOS/correctness differences, and fails only if a
+    clear-margin divergence before `fail_before` exists. With `prompt_tokens`, each problem's prompt length is recorded and
     named in its messages (does a shorter prompt, i.e. a more left-padded row, diverge?). With `details_a`/`details_b`
     (per key: "margins" as recorded by the runs, and "admitted"/"cache_len"/"running_rows"), each divergence records
     both runs' top-2 margin at that token, the tie verdict and how each row was admitted, also in its message."""
     failures: List[str] = []
     warnings: List[str] = []
     per: Dict[str, Any] = {}
+    clear_early = False
     if set(a) != set(b):
         failures.append(f"{name}: problem sets differ ({sorted(map(str, set(a) ^ set(b)))})")
     for key in sorted(set(a) & set(b), key=str):
@@ -162,17 +212,26 @@ def compare_runs(
         adm_b = per[str(key)].get(f"admission_{labels[1]}")
         if adm_b:
             extra += f"; {labels[1]} row {adm_b}"
-        if idx < EARLY_BUG:
-            cause = ("a near tie: consistent with bf16 noise, check the margins" if verdict == "near_tie"
-                     else "likely a positions/mask bug")
-            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {EARLY_BUG}): {cause}{extra}")
+        limit = EARLY_BUG if idx < EARLY_BUG else fail_before
+        if idx < fail_before and verdict == "near_tie":
+            warnings.append(f"{name}: {key}{prompt} diverges at token {idx} (< {limit}): bf16 tie{extra}")
+        elif idx < EARLY_BUG:
+            clear_early = True
+            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {EARLY_BUG}): likely a "
+                            f"positions/mask bug{extra}")
         elif idx < fail_before:
+            clear_early = True
             failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {fail_before}){extra}")
         elif idx < STRICT_PREFIX:
             warnings.append(f"{name}: {key}{prompt} diverges at token {idx} (< {STRICT_PREFIX}){extra}")
     divs = [v["first_divergence"] for v in per.values() if v["first_divergence"] != "identical"]
+    agg = aggregate_diff(sorted(set(a) & set(b), key=str), a, b, details_a, details_b)
+    agg["clear_margin_early_divergence"] = clear_early
+    if agg["flagged"]:
+        (failures if clear_early else warnings).append(
+            f"{name}: runs differ systematically ({labels[1]} vs {labels[0]}): {'; '.join(agg['flagged'])}")
     summary = {"problems": len(per), "identical": len(per) - len(divs),
-               "min_divergence": min(divs) if divs else None, "per_problem": per}
+               "min_divergence": min(divs) if divs else None, "aggregate": agg, "per_problem": per}
     return summary, failures, warnings
 
 
@@ -259,8 +318,10 @@ class BudgetBackend:
 
 
 def run_details(recs: Mapping[Hashable, Mapping[str, Any]]) -> Dict[Hashable, Dict[str, Any]]:
-    """Per job: its recorded margins (if any) and how it was admitted, for `compare_runs`."""
-    return {k: {"margins": r.get("margins"), **(r.get("admission") or {})} for k, r in recs.items()}
+    """Per job: its recorded margins (if any), how it was admitted, how it stopped and (if graded) whether it was
+    correct, for `compare_runs`."""
+    return {k: {"margins": r.get("margins"), "stopped_by": r.get("stopped_by"), "correct": r.get("correct"),
+                **(r.get("admission") or {})} for k, r in recs.items()}
 
 
 def budgets_for(keys: Sequence[Hashable], max_new_tokens: int, fractions: Sequence[float]) -> Dict[Hashable, int]:
@@ -477,8 +538,10 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
                 out = model.generate(input_ids=ids, attention_mask=enc["attention_mask"].to(device),
                                      generation_config=gc,
                                      logits_processor=transformers.LogitsProcessorList([recorder]))
-            ref_details[pid] = {"margins": recorder.margins, "admitted": "reference (stock generate, batch 1)"}
             new = out[0, ids.shape[1]:].tolist()
+            eos_in_budget = bool(new) and new[-1] in eos_ids and len(new) <= greedy_budgets[pid]
+            ref_details[pid] = {"margins": recorder.margins, "admitted": "reference (stock generate, batch 1)",
+                                "stopped_by": "eos" if eos_in_budget else "budget"}
             ref_info[pid] = {"prompt_tokens": ids.shape[1], "gen_tokens": len(new),
                              "ended_by_eos": bool(new) and new[-1] in eos_ids,
                              "seconds": round(time.perf_counter() - t1, 1)}

@@ -191,8 +191,13 @@ calculator); and a sampled run (eval settings, seed 0) of 3 problems, 1 slot vs 
 token budget (fractions of 768), so rows end at different steps and refills merge into running caches.
 In the report look at `passed`, `failures` and `warnings` first, then, per comparison, `per_problem[...]`
 `first_divergence` (`identical` or the first differing token index) and `class`: `early_likely_bug` (before
-16 tokens: positions, masks or cache merge; always a failure), `within_64` (a failure for the greedy calc-off
-comparisons, a warning elsewhere) and `late_bf16_noise` (reported only: batched bf16 kernels differ slightly).
+16 tokens: positions, masks or cache merge), `within_64` (counts as early for the greedy calc-off comparisons, a
+warning elsewhere) and `late_bf16_noise` (reported only: batched bf16 kernels differ slightly). An early
+divergence fails only if the top-2 logit margin there is clear in both runs (or no margins were recorded); a near
+tie in either run is a `bf16 tie` warning, since another batch composition can flip a tied argmax. Each
+comparison's `aggregate` reports the mean (absolute) generated-length difference, problems where only one run
+stopped by EOS and, if graded, correctness disagreements; it warns when these differ systematically, and fails
+only together with a clear-margin early divergence.
 `greedy_on.injections` gives calculator fires per problem and whether injected spans match before any divergence;
 `env` and `perf` give GPU, torch/transformers versions, attention implementation, load time, tokens/s and peak
 memory per run. A finished check is skipped until the code it exercises changes (its marker key carries that

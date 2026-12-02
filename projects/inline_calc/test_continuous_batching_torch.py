@@ -41,6 +41,8 @@ if HAVE_TORCH:
 
 EOS = 1
 CALC_ALPHABET = "0123456789+*= "  # with the calculator on, sampling is restricted to these (and EOS) so it fires
+CALC_PREFIX = "2 + 3 ="  # with the calculator on, every row's first generated tokens: the calculator must fire
+CALC_PREFIX_INJECT = " 5"
 
 
 class CharTokenizer:
@@ -93,7 +95,19 @@ def tiny_model():
 if HAVE_TORCH:
 
     class CalcAlphabetBackend(ev.HFRowBackend):
-        """Samples only from CALC_ALPHABET and EOS, so the random model writes `12+7=` and the calculator fires."""
+        """Each row's first generated tokens are CALC_PREFIX (every other logit masked, so the row's generator is
+        used exactly as for a sampled token), which the calculator must answer with CALC_PREFIX_INJECT; after it the
+        row samples only from CALC_ALPHABET and EOS, so further `12+7=` may fire too."""
+
+        def _choose(self, logits: "torch.Tensor", ids: List[List[int]], *a: Any) -> List[int]:
+            logits = logits.clone()
+            for b, row in enumerate(ids):
+                if len(row) < len(CALC_PREFIX):
+                    forced = ord(CALC_PREFIX[len(row)])
+                    keep = logits[b, forced].clone()
+                    logits[b] = float("-inf")
+                    logits[b, forced] = keep
+            return super()._choose(logits, ids, *a)
 
         def _sample(self, logits: "torch.Tensor", gens: Sequence["torch.Generator"]) -> List[int]:
             allowed = torch.full_like(logits, float("-inf"))
@@ -152,14 +166,26 @@ class TestHFRowBackend(unittest.TestCase):
 
     def test_mixed_prompt_lengths_admitted_together_match_alone(self) -> None:
         """Short and long prompts admitted in one batch (and refilled into freed slots) give each job exactly its
-        batch-1 tokens, with the calculator off and on."""
+        batch-1 tokens, with the calculator off and on (on: every row starts with the forced CALC_PREFIX, so the
+        calculator fires in every row at a known span, and the injected spans/texts match too)."""
+        first_span = [len(CALC_PREFIX), len(CALC_PREFIX) + len(CALC_PREFIX_INJECT)]
         for calc in ("off", "on"):
             alone = self._run(slots=1, jobs=self.mixed_jobs, calc=calc)
             if calc == "on":
-                self.assertGreater(sum(r["calc_fires"] for r in alone.values()), 0, "the calculator should fire")
+                for key, r in alone.items():
+                    self.assertGreater(r["calc_fires"], 0, f"the calculator should fire in {key}")
+                    self.assertTrue(r["text"].startswith(CALC_PREFIX + CALC_PREFIX_INJECT), key)
+                    self.assertEqual((r["injected_token_spans"][0], r["injected_text"][0]),
+                                     (first_span, CALC_PREFIX_INJECT), key)
             for slots, refill_min in ((5, 5), (3, 1), (2, 2)):
-                self.assertEqual(self._run(slots, refill_min, jobs=self.mixed_jobs, calc=calc), alone,
-                                 f"calc={calc} slots={slots} refill_min={refill_min}")
+                batched = self._run(slots, refill_min, jobs=self.mixed_jobs, calc=calc)
+                msg = f"calc={calc} slots={slots} refill_min={refill_min}"
+                for key in alone:
+                    self.assertEqual((batched[key]["calc_fires"], batched[key]["injected_token_spans"],
+                                      batched[key]["injected_text"]),
+                                     (alone[key]["calc_fires"], alone[key]["injected_token_spans"],
+                                      alone[key]["injected_text"]), f"{msg} {key}")
+                self.assertEqual(batched, alone, msg)
 
     def test_admitted_rows_are_bitwise_their_batch1_prefill(self) -> None:
         """Each row of a mixed-length admit has exactly the first-token logits, linear-attention states and (unpadded)
