@@ -16,9 +16,12 @@ Every job has its own token budget (staggered fractions of --max-new-tokens): a 
 if it had ended, so rows end at different steps and each refill merges a fresh prefill into a running cache (the
 path a real eval takes when sequences end at their EOS). Comparisons cover each problem's budget.
 
-Any divergence before 16 tokens is flagged as a likely bug (positions, masks, cache merge). Later divergences in
-(c) and (d) are reported, and in (b) after 64 tokens, as bf16 batching noise. Writes a JSON report (rewritten after
-each section) and exits non-zero on failure.
+Any divergence before 16 tokens fails (positions, masks, cache merge). Later divergences in (c) and (d) are
+reported, and in (b) after 64 tokens, as bf16 batching noise. At each first divergence of a greedy comparison the
+report gives both runs' top-2 logit margin at that token (a near tie, see `is_near_tie`, means a bf16 rounding
+difference can flip the argmax: noise; a large margin means the runs computed different things: a bug) and how the
+row entered its batch (with the first rows, or admitted mid-run into a running cache, with that cache's length).
+Writes a JSON report (rewritten after each section) and exits non-zero on failure.
 
     python projects/inline_calc/gpu_selfcheck.py --out /tmp/gpucheck.json
 """
@@ -44,6 +47,7 @@ EARLY_BUG = 16  # divergence before this many tokens: likely a positions/mask/ca
 STRICT_PREFIX = 64  # (b): no divergence allowed within this many tokens
 GREEDY_BUDGET_FRACTIONS = (1.0, 0.6, 0.85, 0.7, 0.95, 0.75)  # per problem, in record order
 SAMPLED_BUDGET_FRACTIONS = (1.0, 0.6, 0.8)
+NEAR_TIE_LOGIT = 0.1  # top-2 logit margin up to which a flipped argmax is plausible bf16 noise
 
 
 # =============================================================================
@@ -58,6 +62,47 @@ def first_divergence(a: Sequence[int], b: Sequence[int]) -> Optional[int]:
         if a[i] != b[i]:
             return i
     return None if len(a) == len(b) else n
+
+
+def bf16_ulp(x: float) -> float:
+    """Spacing of bfloat16 numbers (8 significant bits) around `x`: the logits' own rounding step."""
+    x = abs(x)
+    return 2.0 ** (math.floor(math.log2(x)) - 7) if x > 0 else 0.0
+
+
+def is_near_tie(top: float, margin: float) -> bool:
+    """A top-2 margin a bf16 rounding difference can close: up to NEAR_TIE_LOGIT, or two bf16 steps at the top
+    logit (bf16 logits near 20 are multiples of 0.125, so a one-step gap is still a tie)."""
+    return margin <= max(NEAR_TIE_LOGIT, 2 * bf16_ulp(top))
+
+
+def margin_at(details: Optional[Mapping[Hashable, Mapping[str, Any]]], key: Hashable,
+              idx: int) -> Optional[Dict[str, Any]]:
+    """{"top", "margin", "near_tie"} of a run's logits at token `idx`, if it recorded margins (`details[key]
+    ["margins"]`, one [top logit, top1 - top2] per generated token)."""
+    margins = (details or {}).get(key, {}).get("margins")
+    if not margins or idx >= len(margins):
+        return None
+    top, margin = margins[idx]
+    return {"top": round(float(top), 4), "margin": round(float(margin), 4),
+            "near_tie": is_near_tie(float(top), float(margin))}
+
+
+def tie_verdict(ma: Optional[Mapping[str, Any]], mb: Optional[Mapping[str, Any]]) -> str:
+    """near_tie: every recorded margin at the divergence is a near tie (bf16 noise); large_margin: one is not (a
+    real difference in what the runs computed); unknown: no margins recorded."""
+    known = [m for m in (ma, mb) if m is not None]
+    if not known:
+        return "unknown"
+    return "near_tie" if all(m["near_tie"] for m in known) else "large_margin"
+
+
+def describe_admission(info: Optional[Mapping[str, Any]]) -> Optional[str]:
+    if not info or "admitted" not in info:
+        return None
+    if info["admitted"] == "mid_run":
+        return f"admitted mid-run (cache {info.get('cache_len')} cols, {info.get('running_rows')} rows running)"
+    return {"start": "admitted with the first rows"}.get(info["admitted"], str(info["admitted"]))
 
 
 def classify(idx: Optional[int]) -> str:
@@ -77,11 +122,16 @@ def compare_runs(
     *,
     fail_before: int,
     prompt_tokens: Optional[Mapping[Hashable, int]] = None,
+    details_a: Optional[Mapping[Hashable, Mapping[str, Any]]] = None,
+    details_b: Optional[Mapping[Hashable, Mapping[str, Any]]] = None,
+    labels: Tuple[str, str] = ("a", "b"),
 ) -> Tuple[Dict[str, Any], List[str], List[str]]:
     """Per-problem first divergence of `b` from `a` (same keys). A divergence before `fail_before` fails, one before
-    EARLY_BUG is labelled a likely bug, one before STRICT_PREFIX (but allowed) warns, later ones are only reported.
-    With `prompt_tokens`, each problem's prompt length is recorded and named in its messages (does a shorter prompt,
-    i.e. a more left-padded row, diverge?)."""
+    EARLY_BUG is labelled a likely bug (unless both runs' margins say near tie), one before STRICT_PREFIX (but
+    allowed) warns, later ones are only reported. With `prompt_tokens`, each problem's prompt length is recorded and
+    named in its messages (does a shorter prompt, i.e. a more left-padded row, diverge?). With `details_a`/`details_b`
+    (per key: "margins" as recorded by the runs, and "admitted"/"cache_len"/"running_rows"), each divergence records
+    both runs' top-2 margin at that token, the tie verdict and how each row was admitted, also in its message."""
     failures: List[str] = []
     warnings: List[str] = []
     per: Dict[str, Any] = {}
@@ -96,15 +146,30 @@ def compare_runs(
         if prompt_tokens is not None and key in prompt_tokens:
             per[str(key)]["prompt_tokens"] = prompt_tokens[key]
             prompt = f" (prompt {prompt_tokens[key]} tokens)"
+        for label, details in zip(labels, (details_a, details_b), strict=True):
+            adm = describe_admission((details or {}).get(key))
+            if adm is not None:
+                per[str(key)][f"admission_{label}"] = adm
         if idx is None:
             continue
+        ma, mb = margin_at(details_a, key, idx), margin_at(details_b, key, idx)
+        verdict = tie_verdict(ma, mb)
+        per[str(key)].update({f"margin_{labels[0]}": ma, f"margin_{labels[1]}": mb, "tie_verdict": verdict})
+        extra = ""
+        if verdict != "unknown":
+            shown = ", ".join(f"{lab} {m['margin']:.3f}" if m else f"{lab} n/a" for lab, m in zip(labels, (ma, mb)))
+            extra += f"; top-2 margins {shown} ({verdict})"
+        adm_b = per[str(key)].get(f"admission_{labels[1]}")
+        if adm_b:
+            extra += f"; {labels[1]} row {adm_b}"
         if idx < EARLY_BUG:
-            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {EARLY_BUG}): likely a positions/mask "
-                            f"bug")
+            cause = ("a near tie: consistent with bf16 noise, check the margins" if verdict == "near_tie"
+                     else "likely a positions/mask bug")
+            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {EARLY_BUG}): {cause}{extra}")
         elif idx < fail_before:
-            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {fail_before})")
+            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {fail_before}){extra}")
         elif idx < STRICT_PREFIX:
-            warnings.append(f"{name}: {key}{prompt} diverges at token {idx} (< {STRICT_PREFIX})")
+            warnings.append(f"{name}: {key}{prompt} diverges at token {idx} (< {STRICT_PREFIX}){extra}")
     divs = [v["first_divergence"] for v in per.values() if v["first_divergence"] != "identical"]
     summary = {"problems": len(per), "identical": len(per) - len(divs),
                "min_divergence": min(divs) if divs else None, "per_problem": per}
@@ -136,7 +201,9 @@ def compare_injections(
 class BudgetBackend:
     """Wraps a row backend so each job stops at its own token budget: at that token the scheduler sees `stop_id`
     (an EOS) instead, so rows end at staggered steps. The record gets `token_ids` (every token the model or
-    calculator produced, the EOS included when it was real) and `stopped_by` ("eos", "budget" or "limit")."""
+    calculator produced, the EOS included when it was real), `stopped_by` ("eos", "budget" or "limit"), `admission`
+    (with the first rows, or mid-run into a running cache of `cache_len` columns) and, when the inner backend
+    records them, `margins` (top logit and top-2 margin per token)."""
 
     def __init__(self, inner: Any, budgets: Mapping[Hashable, int], eos_ids: Sequence[int]) -> None:
         self.inner = inner
@@ -144,8 +211,15 @@ class BudgetBackend:
         self.eos = set(eos_ids)
         self.stop_id = min(self.eos)
         self.rows: List[List[Any]] = []  # [job key, tokens so far, stopped by budget]
+        self.admission: Dict[Hashable, Dict[str, Any]] = {}
 
     def admit(self, jobs: Sequence[Job]) -> List[int]:
+        mask = getattr(self.inner, "mask", None)
+        for j in jobs:
+            self.admission[j.key] = (
+                {"admitted": "mid_run", "running_rows": len(self.rows),
+                 "cache_len": int(mask.shape[1]) if mask is not None else None}
+                if self.rows else {"admitted": "start", "running_rows": 0, "cache_len": 0})
         tokens = self.inner.admit(jobs)
         self.rows += [[j.key, 0, False] for j in jobs]
         return self._apply(range(len(self.rows) - len(jobs), len(self.rows)), tokens)
@@ -167,8 +241,12 @@ class BudgetBackend:
     def finish(self, row: int, ended_by_eos: bool) -> Dict[str, Any]:
         forced = self.rows[row][2]
         ids = list(self.inner.ids[row])
+        margins = getattr(self.inner, "margins", None)
         rec = self.inner.finish(row, ended_by_eos and not forced)
         rec["token_ids"] = ids
+        rec["admission"] = self.admission.get(self.rows[row][0])
+        if margins is not None:
+            rec["margins"] = list(margins[row])
         rec["stopped_by"] = "budget" if forced else ("eos" if ended_by_eos else "limit")
         return rec
 
@@ -178,6 +256,11 @@ class BudgetBackend:
 
     def status(self) -> str:
         return self.inner.status()
+
+
+def run_details(recs: Mapping[Hashable, Mapping[str, Any]]) -> Dict[Hashable, Dict[str, Any]]:
+    """Per job: its recorded margins (if any) and how it was admitted, for `compare_runs`."""
+    return {k: {"margins": r.get("margins"), **(r.get("admission") or {})} for k, r in recs.items()}
 
 
 def budgets_for(keys: Sequence[Hashable], max_new_tokens: int, fractions: Sequence[float]) -> Dict[Hashable, int]:
@@ -271,10 +354,47 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
     import eval_inline_calc as ev  # noqa: PLC0415
 
     class GreedyRowBackend(ev.HFRowBackend):
-        """HFRowBackend with argmax instead of sampling (same prefill, cache merge/evict and calculator path)."""
+        """HFRowBackend with argmax instead of sampling (same prefill, cache merge/evict and calculator path), which
+        records each row's [top logit, top-2 margin] per token in `margins` (aligned with `ids`)."""
+
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            super().__init__(*a, **kw)
+            self.margins: List[List[List[float]]] = []
+            self._last: List[List[float]] = []
+
+        def _choose(self, logits: "torch.Tensor", *a: Any) -> List[int]:
+            top2 = logits.float().topk(2, dim=-1).values.tolist()
+            self._last = [[t1, t1 - t2] for t1, t2 in top2]
+            return super()._choose(logits, *a)
+
+        def admit(self, jobs: Sequence[Job]) -> List[int]:
+            tokens = super().admit(jobs)
+            self.margins += [[m] for m in self._last]
+            return tokens
+
+        def step(self) -> List[int]:
+            tokens = super().step()
+            for row, m in zip(self.margins, self._last, strict=True):
+                row.append(m)
+            return tokens
+
+        def evict(self, keep: Sequence[int]) -> None:
+            super().evict(keep)
+            self.margins = [self.margins[i] for i in keep]
 
         def _sample(self, logits: "torch.Tensor", gens: Sequence["torch.Generator"]) -> List[int]:
             return logits.argmax(-1).tolist()
+
+    class MarginRecorder(transformers.LogitsProcessor):
+        """Records [top logit, top-2 margin] of each step of a batch-1 `generate`, leaving the scores unchanged."""
+
+        def __init__(self) -> None:
+            self.margins: List[List[float]] = []
+
+        def __call__(self, input_ids: "torch.Tensor", scores: "torch.Tensor") -> "torch.Tensor":
+            t1, t2 = scores[0].float().topk(2).values.tolist()
+            self.margins.append([t1, t1 - t2])
+            return scores
 
     t_load = time.perf_counter()
     model, tok, device = ev.load_model_and_tokenizer(args.model, BASE_MODEL)
@@ -343,6 +463,7 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         gc = GenerationConfig(do_sample=False, max_new_tokens=args.max_new_tokens, eos_token_id=eos_ids,
                               pad_token_id=tok.pad_token_id)
         ref: Dict[str, List[int]] = {}
+        ref_details: Dict[str, Dict[str, Any]] = {}
         ref_info: Dict[str, Any] = {}
         peak_reset()
         t0 = time.perf_counter()
@@ -351,9 +472,12 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
                       add_special_tokens=False)
             ids = enc["input_ids"].to(device)
             t1 = time.perf_counter()
+            recorder = MarginRecorder()
             with torch.no_grad():
                 out = model.generate(input_ids=ids, attention_mask=enc["attention_mask"].to(device),
-                                     generation_config=gc)
+                                     generation_config=gc,
+                                     logits_processor=transformers.LogitsProcessorList([recorder]))
+            ref_details[pid] = {"margins": recorder.margins, "admitted": "reference (stock generate, batch 1)"}
             new = out[0, ids.shape[1]:].tolist()
             ref_info[pid] = {"prompt_tokens": ids.shape[1], "gen_tokens": len(new),
                              "ended_by_eos": bool(new) and new[-1] in eos_ids,
@@ -369,14 +493,17 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         s2 = backend_run(GreedyRowBackend, "off", jobs, 2, args.max_new_tokens, greedy_budgets, "greedy_off_slots2")
         ids6 = {k: r["token_ids"] for k, r in s6.items()}
         ids2 = {k: r["token_ids"] for k, r in s2.items()}
+        det6, det2 = run_details(s6), run_details(s2)
         body: Dict[str, Any] = {"reference": ref_info,
                                 "stopped_by": {k: [s6[k]["stopped_by"], s2[k]["stopped_by"]] for k in keys}}
         fails: List[str] = []
         warns: List[str] = []
-        for name, a, b in (("slots6_vs_reference", ref, ids6), ("slots2_vs_reference", ref, ids2),
-                           ("slots2_vs_slots6", ids6, ids2)):
+        for name, a, b, da, db, labels in (
+                ("slots6_vs_reference", ref, ids6, ref_details, det6, ("reference", "slots6")),
+                ("slots2_vs_reference", ref, ids2, ref_details, det2, ("reference", "slots2")),
+                ("slots2_vs_slots6", ids6, ids2, det6, det2, ("slots6", "slots2"))):
             summary, f, w = compare_runs(f"greedy_off {name}", a, b, fail_before=STRICT_PREFIX,
-                                         prompt_tokens=prompt_tokens)
+                                         prompt_tokens=prompt_tokens, details_a=da, details_b=db, labels=labels)
             body[name] = summary
             fails += f
             warns += w
@@ -389,7 +516,8 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         s3 = backend_run(GreedyRowBackend, "on", jobs, 3, args.max_new_tokens, greedy_budgets, "greedy_on_slots3")
         summary, fails, warns = compare_runs("greedy_on slots3_vs_slots1", {k: r["token_ids"] for k, r in s1.items()},
                                              {k: r["token_ids"] for k, r in s3.items()}, fail_before=EARLY_BUG,
-                                             prompt_tokens=prompt_tokens)
+                                             prompt_tokens=prompt_tokens, details_a=run_details(s1),
+                                             details_b=run_details(s3), labels=("slots1", "slots3"))
         inj, inj_fails = compare_injections("greedy_on slots3_vs_slots1", s1, s3)
         if not any(r["calc_fires"] for r in s1.values()):
             warns.append("greedy_on: the calculator never fired (injection parity untested)")
@@ -405,7 +533,8 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         s3 = backend_run(ev.HFRowBackend, "off", jobs, 3, args.sample_max_new_tokens, budgets, "sampled_slots3")
         summary, fails, warns = compare_runs("sampled slots3_vs_slots1", {k: r["token_ids"] for k, r in s1.items()},
                                              {k: r["token_ids"] for k, r in s3.items()}, fail_before=EARLY_BUG,
-                                             prompt_tokens=prompt_tokens)
+                                             prompt_tokens=prompt_tokens, details_a=run_details(s1),
+                                             details_b=run_details(s3), labels=("slots1", "slots3"))
         return {"slots3_vs_slots1": summary, "budgets": budgets,
                 "sampling": {"temperature": DEFAULT_TEMPERATURE, "top_p": DEFAULT_TOP_P, "top_k": DEFAULT_TOP_K,
                              "seed": 0}}, fails, warns

@@ -109,6 +109,47 @@ class TestDivergence(unittest.TestCase):
         self.assertEqual(len(fails), 1)
         self.assertIn("short (prompt 146 tokens) diverges at token 2", fails[0])
 
+    def test_near_tie(self) -> None:
+        self.assertEqual(gs.bf16_ulp(20.0), 0.125)
+        self.assertEqual(gs.bf16_ulp(1.5), 2.0 ** -7)
+        self.assertTrue(gs.is_near_tie(3.0, 0.05))
+        self.assertTrue(gs.is_near_tie(20.0, 0.25))  # two bf16 steps at 20
+        self.assertFalse(gs.is_near_tie(20.0, 0.5))
+        self.assertFalse(gs.is_near_tie(3.0, 0.2))
+
+    def test_divergence_margins_and_admission_in_report_and_messages(self) -> None:
+        a = {"tie": [1, 2, 3, 4], "gap": [1, 2, 3, 4], "same": [1, 2]}
+        b = {"tie": [1, 2, 9, 9], "gap": [1, 9, 9, 9], "same": [1, 2]}
+        da = {"tie": {"margins": [[10.0, 3.0], [12.0, 2.0], [20.0, 0.125]], "admitted": "reference"},
+              "gap": {"margins": [[10.0, 3.0], [11.0, 4.5]], "admitted": "reference"}, "same": {}}
+        db = {"tie": {"margins": [[10.0, 3.0], [12.0, 2.0], [20.0, 0.0]], "admitted": "mid_run", "cache_len": 675,
+                      "running_rows": 1},
+              "gap": {"margins": [[10.0, 3.0], [11.0, 4.0]], "admitted": "start", "cache_len": 0},
+              "same": {"admitted": "start"}}
+        summary, fails, _ = gs.compare_runs("x", a, b, fail_before=64, details_a=da, details_b=db,
+                                            labels=("reference", "slots2"))
+        tie, gap = summary["per_problem"]["tie"], summary["per_problem"]["gap"]
+        self.assertEqual(tie["tie_verdict"], "near_tie")
+        self.assertEqual(tie["margin_reference"], {"top": 20.0, "margin": 0.125, "near_tie": True})
+        self.assertEqual(tie["margin_slots2"]["margin"], 0.0)
+        self.assertIn("mid-run (cache 675 cols", tie["admission_slots2"])
+        self.assertEqual(gap["tie_verdict"], "large_margin")
+        self.assertEqual(gap["admission_slots2"], "admitted with the first rows")
+        self.assertEqual(summary["per_problem"]["same"]["admission_slots2"], "admitted with the first rows")
+        self.assertNotIn("tie_verdict", summary["per_problem"]["same"])
+        self.assertEqual(len(fails), 2)
+        gap_msg, tie_msg = fails  # sorted by key
+        self.assertIn("likely a positions/mask bug", gap_msg)
+        self.assertIn("top-2 margins reference 4.500, slots2 4.000 (large_margin)", gap_msg)
+        self.assertIn("near tie", tie_msg)
+        self.assertIn("(near_tie); slots2 row admitted mid-run", tie_msg)
+
+    def test_missing_margins_are_unknown(self) -> None:
+        summary, fails, _ = gs.compare_runs("x", {"p": [1, 2]}, {"p": [1, 3]}, fail_before=64,
+                                            details_a={"p": {"margins": [[5.0, 1.0]]}}, details_b={})
+        self.assertEqual(summary["per_problem"]["p"]["tie_verdict"], "unknown")
+        self.assertIn("likely a positions/mask bug", fails[0])
+
     def test_injection_parity_before_divergence(self) -> None:
         base = {"token_ids": list(range(100)), "calc_fires": 2, "injected_token_spans": [[10, 13], [80, 84]],
                 "injected_text": [" 4", " 7.5"]}
@@ -138,6 +179,10 @@ class TestBudgetBackend(unittest.TestCase):
         self.assertEqual(out[3]["token_ids"], [3000 + i for i in range(1, 81)] + [EOS])
         # Rows ended at different steps, so refills were single jobs joining a running row.
         self.assertEqual(fake.admits, [[1, 2], [3], [4]])
+        self.assertEqual([out[k]["admission"]["admitted"] for k in (1, 2, 3, 4)],
+                         ["start", "start", "mid_run", "mid_run"])
+        self.assertEqual(out[3]["admission"]["running_rows"], 1)
+        self.assertNotIn("margins", out[1])  # the fake backend records none
 
     def test_limit_without_budget(self) -> None:
         fake = FakeRows(eos_after={})

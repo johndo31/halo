@@ -77,12 +77,17 @@ def tiny_model():
     vision = dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64)
     torch.manual_seed(0)
     model = Qwen3_5ForConditionalGeneration(Qwen3_5Config(text_config=text, vision_config=vision)).eval()
+    # On DEVICE before any forward: with CUDA-only causal_conv1d / FLA installed, even this calibration forward runs
+    # their kernels, which reject CPU tensors. The random inputs are drawn on the CPU so they are the same everywhere.
+    model = model.to(DEVICE)
+    inputs = torch.randint(2, 128, (8, 32)).to(DEVICE)
     with torch.no_grad():  # give EOS a near-top logit (least squares on sample hidden states): rows end at varied steps
-        out = model(input_ids=torch.randint(2, 128, (8, 32)), output_hidden_states=True, use_cache=False)
-        hidden = out.hidden_states[-1].reshape(-1, 64)
-        target = out.logits.reshape(-1, 128).max(-1).values.mean() * 0.9
-        model.lm_head.weight[EOS] = torch.linalg.lstsq(hidden, torch.full((hidden.shape[0], 1), target)).solution[:, 0]
-    return model.to(DEVICE)
+        out = model(input_ids=inputs, output_hidden_states=True, use_cache=False)
+        hidden = out.hidden_states[-1].reshape(-1, 64).cpu()
+        target = out.logits.reshape(-1, 128).max(-1).values.mean().cpu() * 0.9
+        eos_row = torch.linalg.lstsq(hidden, torch.full((hidden.shape[0], 1), float(target))).solution[:, 0]
+        model.lm_head.weight[EOS] = eos_row.to(DEVICE)
+    return model
 
 
 if HAVE_TORCH:
@@ -94,6 +99,20 @@ if HAVE_TORCH:
             allowed = torch.full_like(logits, float("-inf"))
             allowed[:, [EOS] + [ord(c) for c in CALC_ALPHABET]] = 0.0
             return super()._sample(logits + allowed, gens)
+
+    class GreedyLoggingBackend(ev.HFRowBackend):
+        """Argmax instead of sampling (as gpu_selfcheck's greedy check), logging the logits of every admit/step."""
+
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            super().__init__(*a, **kw)
+            self.logged: List["torch.Tensor"] = []
+
+        def _choose(self, logits: "torch.Tensor", *a: Any) -> List[int]:
+            self.logged.append(logits.detach().clone())
+            return super()._choose(logits, *a)
+
+        def _sample(self, logits: "torch.Tensor", gens: Sequence["torch.Generator"]) -> List[int]:
+            return logits.argmax(-1).tolist()
 
 
 @unittest.skipUnless(DEVICE is not None, SKIP_REASON)
@@ -170,6 +189,71 @@ class TestHFRowBackend(unittest.TestCase):
                 self.assertTrue(torch.equal(a, b), f"cache state of {job.key}")
             pad = batched.mask.shape[1] - single.mask.shape[1]
             self.assertFalse(bool(batched.mask[row, :pad].any()))
+
+    def test_rows_admitted_into_a_running_batch_match_decoding_alone(self) -> None:
+        """Rows admitted mid-run (after other rows decoded, one was evicted and its padding columns trimmed) into a
+        cache longer than their prompt, then shorter than their prompt: right after the merge each new row's cache
+        is bitwise its batch-1 prefill (keys/values unpadded, linear-attention states, mask), its first token's logits
+        are bitwise the batch-1 ones, its decode logits agree with decoding alone to float rounding and its greedy
+        tokens are identical, and the rows already running keep their own tokens."""
+        long_a, short_b = cb.Job("a", "y" * 120, 0), cb.Job("b", "z" * 40, 0)
+        shorter_c, longer_d = cb.Job("c", "w" * 15, 0), cb.Job("d", "v" * 200, 0)
+        steps_after = 12
+
+        def greedy() -> "GreedyLoggingBackend":
+            return GreedyLoggingBackend(self.model, self.tok, calc="off", eq_ids=set(), gate=None, temperature=0.6,
+                                        top_p=0.95, top_k=20, device=DEVICE)
+
+        def row_states(backend, row: int) -> List["torch.Tensor"]:  # copies: decode updates conv states in place
+            out: List[torch.Tensor] = []
+            n = int(backend.mask[row].sum())
+            ev._map_cache_states(backend.cache, lambda name, t: (out.append(
+                (t[row, ..., -n:, :] if ev._is_seq_state(name) else t[row]).clone()), t)[1])
+            return out
+
+        def alone(job, n_steps: int):
+            b = greedy()
+            with torch.no_grad():
+                b.admit([job])
+                states = row_states(b, 0)
+                for _ in range(n_steps):
+                    b.step()
+            return b.ids[0], [t[0] for t in b.logged], states
+
+        batch = greedy()
+        with torch.no_grad():
+            batch.admit([long_a, short_b])
+            for _ in range(5):
+                batch.step()
+            batch.evict([1])  # a ends: b's leading padding columns are trimmed
+            n_b = len(self.tok.apply_chat_template([{"content": short_b.prompt}])) + 5  # 6th token not yet fed
+            self.assertEqual(batch.mask.shape[1], n_b)
+            self.assertTrue(bool(batch.mask.all()))
+            checks = []
+            for job, prompt_is_shorter in ((shorter_c, True), (longer_d, False)):
+                cache_len, n_logged = batch.mask.shape[1], len(batch.logged)
+                prompt_len = len(self.tok.apply_chat_template([{"content": job.prompt}]))
+                self.assertEqual(prompt_len < cache_len, prompt_is_shorter, job.key)
+                batch.admit([job])
+                row = batch.mask.shape[0] - 1
+                self.assertEqual(batch.mask.shape[1], max(cache_len, prompt_len))
+                self.assertEqual(int(batch.mask[row].sum()), prompt_len)
+                self.assertFalse(bool(batch.mask[row, : batch.mask.shape[1] - prompt_len].any()))
+                states = row_states(batch, row)
+                for _ in range(steps_after):
+                    batch.step()
+                checks.append((job, row, n_logged, states))
+        for job, row, n_logged, states in checks:
+            ids, logits, ref_states = alone(job, len(batch.ids[row]) - 1)  # c also decodes after d's admit
+            self.assertEqual(batch.ids[row], ids, f"greedy tokens of {job.key}")
+            got = [t[row] for t in batch.logged[n_logged + 1 : n_logged + 1 + steps_after]]
+            self.assertTrue(torch.equal(batch.logged[n_logged][0], logits[0]), f"first-token logits of {job.key}")
+            for a, b in zip(states, ref_states, strict=True):
+                self.assertTrue(torch.equal(a, b), f"cache state of {job.key} after the merge")
+            for i, (a, b) in enumerate(zip(got, logits[1 : steps_after + 1], strict=True)):
+                torch.testing.assert_close(a, b, rtol=0, atol=1e-4, msg=f"{job.key} decode step {i + 1}")
+        b_ids, _, _ = alone(short_b, 5 + 2 * steps_after)
+        self.assertEqual(batch.ids[0], b_ids, "the running row b")
 
     def test_cache_alone_matches_full_recompute(self) -> None:
         """Decoding with the cache gives the tokens a cache-free forward over the whole sequence would."""

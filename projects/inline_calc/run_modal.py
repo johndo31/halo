@@ -457,27 +457,41 @@ def _hold(minutes: float, path: str) -> None:
 
 @app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["gpucheck"] * 60)
 def gpucheck(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    _gpucheck_step(key, cfg, force, opts)
+
+
+def _gpucheck_step(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
     """Run gpu_selfcheck.py (report on the volume; a failed check fails the step), then hold the GPU call for
-    `opts["hold_min"]` minutes if asked. The marker key carries the code fingerprint, so a code change reruns it."""
+    `opts["hold_min"]` minutes if asked. The hold also runs after a failed check (report saved first), so the
+    unattended-run and cancel tests do not depend on the check passing; the failure is raised after the hold. The
+    marker key carries the code fingerprint, so a code change reruns it."""
     _ensure_dirs()
     report, hold_file = _gpucheck_paths()
+    hold = float(opts.get("hold_min") or 0)
+    failure: Optional[Exception] = None
     fp = _begin(key, cfg, force)
     if fp is not None:
         cmd = ["python", f"{PROJECT}/gpu_selfcheck.py", "--out", report,
                "--max-new-tokens", str(cfg["max_new_tokens"]), "--model", cfg["model"]]
         try:
             _run(cmd, opts, progress_paths=(report,))
-        except BaseException:
+        except BaseException as e:
             try:
                 _commit()  # keep the partial report: it says what failed
-            except Exception as e:  # noqa: BLE001
-                print(f"[gpucheck] commit after failure failed: {e}", flush=True)
-            raise
-        rep = json.loads(Path(report).read_text())
-        _finish(key, cfg, fp, passed=rep.get("passed"), failures=rep.get("failures"), warnings=rep.get("warnings"))
-    hold = float(opts.get("hold_min") or 0)
+            except Exception as ce:  # noqa: BLE001
+                print(f"[gpucheck] commit after failure failed: {ce}", flush=True)
+            if hold <= 0 or not isinstance(e, Exception):  # no hold asked, or interrupted/cancelled: stop here
+                raise
+            print(f"[gpucheck] self-check failed ({e!r}); holding {hold} min before raising it", flush=True)
+            failure = e
+        else:
+            rep = json.loads(Path(report).read_text())
+            _finish(key, cfg, fp, passed=rep.get("passed"), failures=rep.get("failures"),
+                    warnings=rep.get("warnings"))
     if hold > 0:
         _hold(hold, hold_file)
+    if failure is not None:
+        raise failure
 
 
 # -------------------------------------------------------------------------------------------------

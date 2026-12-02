@@ -226,6 +226,36 @@ class LockCancelTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run_modal.build_plan("smoke", {**base, "hold_min": 1.0})
 
+    def test_gpucheck_holds_after_a_failed_check_then_raises(self) -> None:
+        events: List[str] = []
+
+        def failing_run(cmd: List[str], opts: Dict[str, Any], progress_paths: Any = ()) -> None:
+            events.append("run")
+            raise RuntimeError("gpu_selfcheck.py exited 1")
+
+        cfg = {"max_new_tokens": 768, "model": "m"}
+        with mock.patch.object(run_modal, "_ensure_dirs", lambda: None), \
+                mock.patch.object(run_modal, "_begin", lambda key, cfg, force: "fp"), \
+                mock.patch.object(run_modal, "_run", failing_run), \
+                mock.patch.object(run_modal, "_commit", lambda: events.append("commit")), \
+                mock.patch.object(run_modal, "_finish", lambda *a, **k: events.append("finish")), \
+                mock.patch.object(run_modal, "_hold", lambda minutes, path: events.append(f"hold {minutes}")):
+            with self.assertRaisesRegex(RuntimeError, "exited 1"):
+                run_modal._gpucheck_step("k", cfg, False, {"hold_min": 2.0})
+            self.assertEqual(events, ["run", "commit", "hold 2.0"])  # report kept, hold run, failure re-raised
+            events.clear()
+            with self.assertRaisesRegex(RuntimeError, "exited 1"):
+                run_modal._gpucheck_step("k", cfg, False, {"hold_min": 0})
+            self.assertEqual(events, ["run", "commit"])  # no hold asked: fails at once
+
+            def interrupted(*a: Any, **k: Any) -> None:
+                raise KeyboardInterrupt
+
+            events.clear()
+            with mock.patch.object(run_modal, "_run", interrupted), self.assertRaises(KeyboardInterrupt):
+                run_modal._gpucheck_step("k", cfg, False, {"hold_min": 2.0})
+            self.assertEqual(events, ["commit"])  # interrupted (e.g. cancelled): no hold
+
     def test_wait_stopped_is_bounded(self) -> None:
         FakeCall("child-z", self.log)  # never stops
         t0 = time.time()
