@@ -48,6 +48,7 @@ from run_state import (  # noqa: E402
     clear_stage,
     config_fingerprint,
     finish_stage,
+    resolve_adapter_dir as _resolve_adapter_dir,
     run_watched,
     stage_status,
 )
@@ -81,7 +82,7 @@ TIMEOUT_MIN: Dict[str, int] = {
     "upload": 60,
     "smoke": 45,  # base model, both arms, 2 problems per tier, 4k tokens
     "calib": 150,  # base model, both arms, N problems per tier, no practical token cap
-    "eval": 240,  # one model, both calculator arms, 3 seeds x 150 problems at up to 16k tokens
+    "eval": 360,  # one model, both calculator arms, 3 seeds x 150 problems at up to 16k tokens
     "sft": 240,  # SFT + merge
     "rollouts": 360,  # 450 prompts x 8 generations at up to 8k tokens
     "grpo": 240,  # offline GRPO + merge
@@ -232,7 +233,8 @@ def _train_and_merge(
         finish_stage(Path(MARKERS), sub, fp, cfg)
         _commit()
     _wipe(merged)  # a merge that did not finish (the step's DONE marker is written after it)
-    _run(["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir", lora, "--output_dir", merged],
+    adapter_dir = _resolve_adapter_dir(lora)
+    _run(["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir", adapter_dir, "--output_dir", merged],
          opts, progress_paths=(merged,))
 
 
@@ -305,6 +307,8 @@ def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> 
                "--out-json", f"{stem}.json", "--out-preds", f"{stem}.jsonl"]
         if cfg["limit"]:
             cmd += ["--limit", str(cfg["limit"])]
+            if cfg["limit"] > 50:
+                cmd += ["--per-tier", str(cfg["limit"])]
         if force:
             cmd.append("--restart")
         _run(cmd, opts, progress_paths=(f"{stem}.jsonl",))

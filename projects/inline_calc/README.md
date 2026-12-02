@@ -36,7 +36,7 @@ injected results instead of re-checking them.
 | 1. Data | `python projects/inline_calc/generate_dataset.py --out data/inline_calc` | `train/val/test.jsonl`, `sft_train.jsonl`, `sft_val.jsonl` |
 | 2. Publish data | upload `sft_train.jsonl` as `data/train.jsonl` of `Johndo3/inline-calc-sft` (`run_modal.py --stage data --hf-user ...`) | public HF dataset |
 | 3. SFT | `python scripts/training/sft.py projects/inline_calc/sft_mimo_9b.yaml` | LoRA adapter |
-| 4. Merge | `python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora> --output_dir <merged>` | full checkpoint |
+| 4. Merge | `python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-<step> --output_dir <merged>` | full checkpoint |
 | 5. Rollouts | `python projects/inline_calc/eval_inline_calc.py --model <merged> --calc on --split train --per-tier 150 --num-generations 8 --max-new-tokens 8192 --dump-offline-grpo offline_grpo_r1.jsonl` | scored GRPO rows + `offline_grpo_r1.injected.jsonl` |
 | 6. GRPO | `python scripts/training/grpo/offline.py projects/inline_calc/grpo_mimo_9b.yaml --model_name_or_path=<merged> --output_dir=<lora>` | LoRA adapter |
 | 7. Merge | as step 4 | full checkpoint, published as the submission model |
@@ -171,7 +171,7 @@ with a single `--stage`, not with `all`).
 
 **Cost safety.** A child command with no output and no progress-file update for `--stall-min` minutes (default
 15; generation prints a heartbeat every minute, training logs every few steps) is killed and its GPU function
-fails at once. Each step has its own timeout (`TIMEOUT_MIN` in `run_modal.py`: smoke 45 min, eval 4 h per
+fails at once. Each step has its own timeout (`TIMEOUT_MIN` in `run_modal.py`: smoke 45 min, eval 6 h per
 model, SFT 4 h, rollouts 6 h, GRPO 4 h); `--timeout-min N` overrides it for every step of a run. A step that
 times out resumes on the next run. The Volume is committed every `--commit-min` minutes (default 5) and after
 each command, on top of Modal's own background commits. The workspace spend limit (Modal dashboard, Settings,

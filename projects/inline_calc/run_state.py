@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -214,6 +215,27 @@ def clear_stage(markers_dir: Path, key: str) -> None:
         p = _marker(markers_dir, key, kind)
         if p.exists():
             p.unlink()
+
+
+def resolve_adapter_dir(lora_dir: str | Path) -> str:
+    """Return the latest complete `checkpoint-<N>` subdir containing `adapter_config.json`,
+    falling back to `lora_dir` itself if `lora_dir/adapter_config.json` exists."""
+    root = Path(lora_dir)
+    candidates: List[tuple[int, Path]] = []
+    if root.is_dir():
+        for c in root.iterdir():
+            if not c.is_dir():
+                continue
+            m = re.fullmatch(r"checkpoint-(\d+)", c.name)
+            if m and (c / "adapter_config.json").is_file():
+                candidates.append((int(m.group(1)), c))
+    if candidates:
+        return str(max(candidates, key=lambda pair: pair[0])[1])
+    if (root / "adapter_config.json").is_file():
+        return str(root)
+    raise FileNotFoundError(
+        f"No PEFT adapter_config.json found in {lora_dir} or any checkpoint-<step> subdirectory"
+    )
 
 
 # -------------------------------------------------------------------------------------------------

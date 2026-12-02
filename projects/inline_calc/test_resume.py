@@ -113,6 +113,32 @@ class TestRunState(unittest.TestCase):
         run_state.clear_stage(m, "sft")
         self.assertEqual(run_state.stage_status(m, "sft", run_state.config_fingerprint({"k": 2})), "todo")
 
+    def test_resolve_adapter_dir(self) -> None:
+        # Picks highest integer checkpoint-N with adapter_config.json, ignoring incomplete checkpoint-M.
+        lora = self.tmp / "lora_multi"
+        (lora / "checkpoint-9").mkdir(parents=True)
+        (lora / "checkpoint-9" / "adapter_config.json").write_text("{}", encoding="utf-8")
+        (lora / "checkpoint-100").mkdir(parents=True)
+        (lora / "checkpoint-100" / "adapter_config.json").write_text("{}", encoding="utf-8")
+        (lora / "checkpoint-200").mkdir(parents=True)  # incomplete: no adapter_config.json
+        (lora / "checkpoint-abc").mkdir(parents=True)  # non-numeric: ignored
+        (lora / "checkpoint-abc" / "adapter_config.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(run_state.resolve_adapter_dir(lora), str(lora / "checkpoint-100"))
+
+        # Falls back to root adapter_config.json when no complete checkpoint-* subdir exists.
+        root_only = self.tmp / "lora_root"
+        (root_only / "checkpoint-50").mkdir(parents=True)  # incomplete
+        (root_only / "adapter_config.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(run_state.resolve_adapter_dir(root_only), str(root_only))
+
+        # Raises FileNotFoundError when neither exists (or dir is missing).
+        empty = self.tmp / "lora_empty"
+        (empty / "checkpoint-10").mkdir(parents=True)
+        with self.assertRaises(FileNotFoundError):
+            run_state.resolve_adapter_dir(empty)
+        with self.assertRaises(FileNotFoundError):
+            run_state.resolve_adapter_dir(self.tmp / "nonexistent")
+
 
 class TestWatchdog(unittest.TestCase):
     def _run(self, code: str, **kw: Any) -> bytes:
@@ -221,6 +247,17 @@ class TestResumableEval(unittest.TestCase):
         self.assertEqual(sum(len(c) for c in gen.calls), 24)
         self.assertEqual(result["config"]["max_new_tokens"], 128)
         self.assertTrue(any(".stale-" in x.name for x in self.tmp.iterdir()))
+
+    def test_summarize_injected_token_fraction(self) -> None:
+        self.assertEqual(eval_loop.summarize([])["injected_token_fraction"], 0.0)
+        row = {
+            "passed": True, "answer_ok": True, "finished": True, "think_tokens": 10,
+            "gen_tokens": 20, "sampled_tokens": 17, "injected_tokens": 3,
+            "recheck_count": 0, "calc_fires": 1, "reward": 1.0,
+        }
+        self.assertEqual(eval_loop.summarize([row])["injected_token_fraction"], 0.15)
+        zero_row = {**row, "gen_tokens": 0, "sampled_tokens": 0, "injected_tokens": 0}
+        self.assertEqual(eval_loop.summarize([zero_row])["injected_token_fraction"], 0.0)
 
 
 class TestResumableRollouts(unittest.TestCase):

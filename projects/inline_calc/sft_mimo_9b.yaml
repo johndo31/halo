@@ -10,9 +10,9 @@
 # attn_implementation stays flash_attention_2, since the auto-selected FA4 does not run on compute capability 12.x):
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 #   python scripts/training/sft.py projects/inline_calc/sft_mimo_9b.yaml
-# Then merge the adapter into a full checkpoint:
+# Then merge the latest checkpoint adapter into a full checkpoint:
 #   python scripts/after_training/merge_peft_adapters.py \
-#     --adapter_dir checkpoints/inline-calc/sft-mimo-9b-lora --output_dir checkpoints/inline-calc/sft-mimo-9b-merged
+#     --adapter_dir checkpoints/inline-calc/sft-mimo-9b-lora/checkpoint-<step> --output_dir checkpoints/inline-calc/sft-mimo-9b-merged
 
 # --- Model ---
 model_name_or_path: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B
@@ -60,9 +60,10 @@ output_dir: checkpoints/inline-calc/sft-mimo-9b-lora
 eval_strategy: steps
 eval_steps: 25
 save_strategy: steps
-# ~213 steps in total; a checkpoint every 35 bounds the work lost to an interruption. run_modal.py always passes
-# --resume_from_checkpoint=true (newest complete checkpoint, else a fresh start). save_only_model: false keeps the
-# optimizer and RNG state for an exact resume (LoRA optimizer state is small); at most 2 checkpoints are kept.
+# ~214 steps in total; save_steps: 35 saves at step 210 (within 4 steps of train end) and bounds work lost to an
+# interruption. run_modal.py always passes --resume_from_checkpoint=true (newest complete checkpoint, else a fresh
+# start). save_only_model: false keeps the optimizer and RNG state for an exact resume (LoRA optimizer state is small);
+# at most 2 checkpoints are kept.
 save_steps: 35
 save_total_limit: 2
 save_only_model: false

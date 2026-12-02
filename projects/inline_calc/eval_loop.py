@@ -71,6 +71,7 @@ def summarize(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     n_correct = sum(r["passed"] for r in rows)
     gen_sum = sum(r["gen_tokens"] for r in rows)
     sampled_sum = sum(r["sampled_tokens"] for r in rows)
+    injected_sum = sum(r["injected_tokens"] for r in rows)
     return {
         "n": len(rows),
         "accuracy": round(n_correct / n, 4),
@@ -81,6 +82,7 @@ def summarize(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         "median_think_tokens": statistics.median([r["think_tokens"] for r in rows]) if rows else 0,
         "mean_gen_tokens": _mean([r["gen_tokens"] for r in rows]),
         "mean_sampled_tokens": _mean([r["sampled_tokens"] for r in rows]),
+        "injected_token_fraction": round(injected_sum / gen_sum, 5) if gen_sum else 0.0,
         # All generated tokens (thinking + answer, injected included) per correct answer; lower is better.
         "tokens_per_correct": round(gen_sum / n_correct, 2) if n_correct else None,
         # The same without the coprocessor's injected tokens (what the model actually had to sample).

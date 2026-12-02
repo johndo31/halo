@@ -10,7 +10,7 @@
 #        PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 #        python scripts/training/grpo/offline.py projects/inline_calc/grpo_mimo_9b.yaml \
 #          --model_name_or_path=<merged policy> --output_dir=checkpoints/inline-calc/grpo-r1-lora
-#   3. Merge: python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora> --output_dir <merged>
+#   3. Merge: python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-<step> --output_dir <merged>
 # A later round N uses its own rollout file: run_modal.py writes a per-round copy of this config whose
 # dataset is offline_grpo_r<N>.jsonl (the `dataset` key cannot be overridden on the command line).
 
@@ -71,7 +71,8 @@ output_dir: checkpoints/inline-calc/grpo-mimo-9b-lora
 eval_strategy: steps
 eval_steps: 50
 save_strategy: steps
-# About 27 optimizer steps per round (~430 rows / 16), so save every 10 to make an interruption cheap.
+# After expanding 8 completions/group (~320-430 non-degenerate groups -> ~2560-3440 rows / batch 16),
+# expect ~160-213 optimizer steps per round; save_steps: 10 bounds lost work and saves within 9 steps of train end.
 # run_modal.py always passes --resume_from_checkpoint=true; save_only_model: false gives an exact resume.
 save_steps: 10
 save_total_limit: 2
