@@ -1,10 +1,10 @@
 """Torch-free, resumable drivers for evaluation and offline-GRPO rollout generation.
 
-Generation itself is injected (`generate_fn`), so the CPU tests exercise saving, skipping and summaries with a
-fake generator. Each finished problem (per seed) or rollout group is appended and fsynced at once; a rerun with
-the same config skips what is on disk, and a different config is refused (see run_state.prepare_resumable).
-Batch boundaries and per-batch seeds are fixed by position in the full problem list, so a resumed run samples
-the remaining batches with the same seeds an uninterrupted run would have used.
+Generation itself is injected (`generate_fn`, a `continuous_batching.StreamFn`), so the CPU tests exercise saving,
+skipping and summaries with a fake generator. Each problem (per seed) or rollout group is appended and fsynced the
+moment it ends; a rerun with the same config skips what is on disk, and a different config is refused (see
+run_state.prepare_resumable). Every sequence samples from a seed of (seed, problem id[, generation]), so a resumed
+run samples the remaining problems as an uninterrupted one would.
 """
 
 from __future__ import annotations
@@ -17,13 +17,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from calc_reward import count_completion_rechecks
+from continuous_batching import Job, StreamFn, order_by_expected_length, sample_seed
 from geo_bench import TIERS, extract_graded_answer, verify_prediction
 from run_state import append_jsonl, prepare_resumable, read_jsonl_repair, truncate_jsonl_lines, write_json_atomic
 
 # Bump when generation or scoring semantics change, so old result files are not resumed into new ones.
-EVAL_PROTOCOL = "inline-calc-eval-v2"
-
-GenerateFn = Callable[[Sequence[str], int], List[Dict[str, Any]]]  # (prompts, batch_seed) -> generations
+EVAL_PROTOCOL = "inline-calc-eval-v3"  # v3: continuous batching, per-problem sampling generators
 
 
 def records_digest(records: Sequence[Mapping[str, Any]]) -> str:
@@ -32,11 +31,6 @@ def records_digest(records: Sequence[Mapping[str, Any]]) -> str:
     for r in records:
         h.update(json.dumps([r["id"], r["prompt"], r["verifier_meta"]], sort_keys=True).encode("utf-8"))
     return h.hexdigest()[:16]
-
-
-def batch_seed(seed: int, batch_start: int) -> int:
-    """The RNG seed of the batch that starts at `batch_start` (fixed, so resumed batches sample as before)."""
-    return seed * 1_000_003 + batch_start
 
 
 # =============================================================================
@@ -157,8 +151,7 @@ def build_result(
 def run_eval(
     records: Sequence[Mapping[str, Any]],
     seeds: Sequence[int],
-    batch_size: int,
-    generate_fn: GenerateFn,
+    generate_fn: StreamFn,
     config: Mapping[str, Any],
     *,
     out_preds: Optional[Path],
@@ -167,10 +160,11 @@ def run_eval(
     extra_result: Optional[Mapping[str, Any]] = None,
     log: Callable[[str], None] = lambda s: print(s, flush=True),
 ) -> Dict[str, Any]:
-    """Score every (seed, problem) once, appending each row durably to `out_preds` as soon as its batch ends.
+    """Score every (seed, problem) once, appending each row durably to `out_preds` as soon as it ends.
 
-    With `out_preds` already holding rows of the same config, those (seed, id) pairs are skipped. The summary
-    is rebuilt from the file after every batch and written atomically to `out_json`.
+    With `out_preds` already holding rows of the same config, those (seed, id) pairs are skipped. Jobs run seed by
+    seed, longest-expected problems first. The summary is rebuilt from the saved rows after every row and written
+    atomically to `out_json`.
     """
     t0 = time.perf_counter()
     rows: List[Dict[str, Any]] = []
@@ -191,25 +185,27 @@ def run_eval(
             write_json_atomic(out_json, result)
         return result
 
+    by_id = {r["id"]: r for r in records}
+    ordered = order_by_expected_length(records)
+    jobs = [Job((seed, r["id"]), r["prompt"], sample_seed(seed, r["id"]))
+            for seed in seeds for r in ordered if (seed, r["id"]) not in done]
+
+    def on_result(job: Job, g: Dict[str, Any]) -> None:
+        seed, pid = job.key
+        row = score_row(by_id[pid], g)
+        row["seed"] = seed
+        if fout is not None:
+            append_jsonl(fout, row)
+        rows.append(row)
+        done.add((seed, pid))
+        write_summary()
+        n_seed = sum(1 for s, _ in done if s == seed)
+        log(json.dumps({"progress": f"{len(done)}/{total}", "seed": seed, "seed_done": f"{n_seed}/{len(records)}",
+                        "id": pid, "gen_tokens": g["gen_tokens"], "elapsed_sec": round(time.perf_counter() - t0, 1)}))
+
     try:
-        for seed in seeds:
-            for start in range(0, len(records), batch_size):
-                chunk = [r for r in records[start : start + batch_size] if (seed, r["id"]) not in done]
-                if not chunk:
-                    continue
-                gens = generate_fn([r["prompt"] for r in chunk], batch_seed(seed, start))
-                for rec, g in zip(chunk, gens, strict=True):
-                    row = score_row(rec, g)
-                    row["seed"] = seed
-                    if fout is not None:
-                        append_jsonl(fout, row)
-                    rows.append(row)
-                    done.add((seed, rec["id"]))
-                write_summary()
-                n_seed = sum(1 for s, _ in done if s == seed)
-                log(json.dumps({"progress": f"{len(done)}/{total}", "seed": seed,
-                                "seed_done": f"{n_seed}/{len(records)}",
-                                "elapsed_sec": round(time.perf_counter() - t0, 1)}))
+        if jobs:
+            generate_fn(jobs, on_result)
     finally:
         if fout is not None:
             fout.close()
@@ -231,9 +227,8 @@ def rollout_paths(out_path: Path) -> Tuple[Path, Path]:
 def run_rollouts(
     records: Sequence[Mapping[str, Any]],
     num_generations: int,
-    prompts_per_batch: int,
     seed: int,
-    generate_fn: GenerateFn,
+    generate_fn: StreamFn,
     group_fn: GroupFn,
     config: Mapping[str, Any],
     *,
@@ -243,8 +238,9 @@ def run_rollouts(
 ) -> Dict[str, Any]:
     """Sample `num_generations` completions per problem and append one GRPO row per usable group.
 
-    `group_fn(rec, gens) -> (row or None, side_row, stats)`. Per group, in this order and each fsynced: the GRPO
-    row (if any), the side row, then a progress record. The progress file is the source of truth on resume:
+    `group_fn(rec, gens) -> (row or None, side_row, stats)`, called the moment a group's last completion ends
+    (`gens` in generation order). Per group, in this order and each fsynced: the GRPO row (if any), the side row,
+    then a progress record. The progress file is the source of truth on resume:
     rows written after the last progress record (a crash in between) are cut before continuing.
     """
     t0 = time.perf_counter()
@@ -279,25 +275,34 @@ def run_rollouts(
             "injected_spans_path": str(side_path),
         }
 
+    by_id = {r["id"]: r for r in records}
+    jobs = [Job((r["id"], g), r["prompt"], sample_seed(seed, r["id"], g))
+            for r in order_by_expected_length(records) if r["id"] not in done for g in range(num_generations)]
+    pending: Dict[Any, Dict[int, Dict[str, Any]]] = {}
+
     with out_path.open("a", encoding="utf-8") as fout, side_path.open("a", encoding="utf-8") as fside, \
             prog_path.open("a", encoding="utf-8") as fprog:
-        for start in range(0, len(records), prompts_per_batch):
-            chunk = [r for r in records[start : start + prompts_per_batch] if r["id"] not in done]
-            if not chunk:
-                continue
-            prompts = [r["prompt"] for r in chunk for _ in range(num_generations)]
-            gens = generate_fn(prompts, batch_seed(seed, start))
-            for j, rec in enumerate(chunk):
-                group = gens[j * num_generations : (j + 1) * num_generations]
-                row, side, stats = group_fn(rec, group)
-                if row is not None:
-                    append_jsonl(fout, row)
-                    append_jsonl(fside, {"id": rec["id"], **side})
-                entry = {"id": rec["id"], "written": row is not None, "stats": stats}
-                append_jsonl(fprog, entry)
-                progress.append(entry)
-                done.add(rec["id"])
+
+        def on_result(job: Job, gen: Dict[str, Any]) -> None:
+            pid, g = job.key
+            group_gens = pending.setdefault(pid, {})
+            group_gens[g] = gen
+            if len(group_gens) < num_generations:
+                return
+            del pending[pid]
+            rec = by_id[pid]
+            row, side, stats = group_fn(rec, [group_gens[i] for i in range(num_generations)])
+            if row is not None:
+                append_jsonl(fout, row)
+                append_jsonl(fside, {"id": pid, **side})
+            entry = {"id": pid, "written": row is not None, "stats": stats}
+            append_jsonl(fprog, entry)
+            progress.append(entry)
+            done.add(pid)
             log(json.dumps({"progress": f"{len(done)}/{len(records)} groups",
                             "rows_written": sum(1 for p in progress if p["written"]),
                             "elapsed_sec": round(time.perf_counter() - t0, 1)}))
+
+        if jobs:
+            generate_fn(jobs, on_result)
     return summary()

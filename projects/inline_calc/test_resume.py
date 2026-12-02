@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+import continuous_batching
 import eval_loop
 import graft_common
 import run_state
@@ -39,20 +40,23 @@ class _Crash(RuntimeError):
 
 
 class FakeGenerator:
-    """Generates for a list of prompts; optionally crashes on the k-th call (simulating a killed container)."""
+    """Streams one generation per job; optionally crashes after `crash_after` results (a killed container)."""
 
-    def __init__(self, records: Sequence[Dict[str, Any]], crash_on_call: int = -1) -> None:
+    def __init__(self, records: Sequence[Dict[str, Any]], crash_after: int = -1) -> None:
         self.by_prompt = {r["prompt"]: r for r in records}
         self.calls: List[List[str]] = []
         self.seeds: List[int] = []
-        self.crash_on_call = crash_on_call
+        self.crash_after = crash_after
+        self.delivered = 0
 
-    def __call__(self, prompts: Sequence[str], batch_seed: int) -> List[Dict[str, Any]]:
-        if len(self.calls) == self.crash_on_call:
-            raise _Crash("simulated crash")
-        self.calls.append(list(prompts))
-        self.seeds.append(batch_seed)
-        return [_fake_gen(self.by_prompt[p]) for p in prompts]
+    def __call__(self, jobs: Sequence[continuous_batching.Job], on_result) -> None:
+        self.calls.append([j.prompt for j in jobs])
+        for job in jobs:
+            if self.delivered == self.crash_after:
+                raise _Crash("simulated crash")
+            self.seeds.append(job.seed)
+            on_result(job, _fake_gen(self.by_prompt[job.prompt]))
+            self.delivered += 1
 
 
 class TestRunState(unittest.TestCase):
@@ -192,12 +196,12 @@ class TestResumableEval(unittest.TestCase):
                        "problems": eval_loop.records_digest(self.records)}
 
     def _run(self, gen: FakeGenerator, config: Dict[str, Any] | None = None, restart: bool = False):
-        return eval_loop.run_eval(self.records, [0, 1], 5, gen, config or self.config,
+        return eval_loop.run_eval(self.records, [0, 1], gen, config or self.config,
                                   out_preds=self.tmp / "p.jsonl", out_json=self.tmp / "p.json", restart=restart,
                                   log=lambda s: None)
 
     def test_crash_then_resume_skips_done_and_matches_uninterrupted(self) -> None:
-        crashing = FakeGenerator(self.records, crash_on_call=3)  # 3 batches survive: 5 + 5 + 2 rows of seed 0
+        crashing = FakeGenerator(self.records, crash_after=12)  # the 12 rows of seed 0 survive
         with self.assertRaises(_Crash):
             self._run(crashing)
         saved = [json.loads(l) for l in (self.tmp / "p.jsonl").read_text().splitlines()]
@@ -215,10 +219,10 @@ class TestResumableEval(unittest.TestCase):
         self.assertTrue(result["complete"])
         self.assertEqual(json.loads((self.tmp / "p.json").read_text())["per_seed"], result["per_seed"])
 
-        # Same batch seeds as an uninterrupted run, so resumed batches sample exactly as before.
+        # Same per-problem seeds as an uninterrupted run, so resumed problems sample exactly as before.
         fresh_dir = Path(tempfile.mkdtemp())
         full = FakeGenerator(self.records)
-        eval_loop.run_eval(self.records, [0, 1], 5, full, self.config, out_preds=fresh_dir / "p.jsonl",
+        eval_loop.run_eval(self.records, [0, 1], full, self.config, out_preds=fresh_dir / "p.jsonl",
                            log=lambda s: None)
         self.assertEqual(crashing.seeds + resumed.seeds, full.seeds)
 
@@ -278,12 +282,12 @@ class TestResumableRollouts(unittest.TestCase):
                                           "injected_tokens": 2}
 
     def _run(self, gen: FakeGenerator):
-        return eval_loop.run_rollouts(self.records, 2, 3, 101, gen, self.group_fn, self.config,
+        return eval_loop.run_rollouts(self.records, 2, 101, gen, self.group_fn, self.config,
                                       out_path=self.out, log=lambda s: None)
 
     def test_crash_resume_and_cut_rows_without_progress(self) -> None:
         with self.assertRaises(_Crash):
-            self._run(FakeGenerator(self.records, crash_on_call=2))  # 2 batches x 3 prompts survive
+            self._run(FakeGenerator(self.records, crash_after=12))  # 6 groups x 2 generations survive
         side, prog = eval_loop.rollout_paths(self.out)
         self.assertEqual(len(prog.read_text().splitlines()), 6)
         written = len(self.out.read_text().splitlines())

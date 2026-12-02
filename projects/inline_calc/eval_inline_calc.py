@@ -29,18 +29,17 @@ graft_common.py, gate_calibration.py, geo_bench.py, calc_reward.py, calc_coproce
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
-import random
 import time
-from collections import deque
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 import torch.nn.functional as F
 
-from calc_coprocessor import extract_and_eval_expr
 from calc_reward import completion_message, score_completion
+from continuous_batching import CalcInjector, Job, build_generation_record, run_continuous
 from eval_loop import EVAL_PROTOCOL, records_digest, run_eval, run_rollouts
 from graft_common import (
     BASE_MODEL,
@@ -51,23 +50,15 @@ from graft_common import (
     DEFAULT_TOP_P,
     build_completion_loss_mask,
     build_eval_records,
-    calc_zone_allows,
-    clamp_token_spans,
 )
 
 THINK_CLOSE = "</think>"
+_UNPAIRED = object()  # `_zip_states`: no second cache to pair with
 
 
 # =============================================================================
 # Model loading
 # =============================================================================
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 def load_model_and_tokenizer(model_id: str, tokenizer_id: str) -> Tuple[Any, Any, torch.device]:
@@ -246,107 +237,270 @@ def fit_gate_probe(model: Any, tokenizer: Any, device: torch.device) -> Tuple[Ga
 # =============================================================================
 
 
-class CoprocessorLogitsProcessor:
-    """Forces the coprocessor's result tokens after an `=` where `graft_common.calc_zone_allows` permits it
-    (the thinking and the visible text after `</think>`, never inside `<answer>`, code fences or open JSON).
+def _cache_kwarg(model: Any) -> str:
+    """The keyword the model's forward takes its cache under (`cache` in current transformers)."""
+    params = inspect.signature(model.forward).parameters
+    return next((name for name in ("cache", "past_key_values") if name in params), "cache")
 
-    `model.generate` calls this after each forward pass with the ids so far; the last id is the token just
-    sampled. When that token ends the text in `=` and the calculator evaluates the expression before it,
-    the result tokens are queued and forced one per step. `calc="off"` never fires (same code path).
-    With a gate, the probe reads the hidden state of that `=` token itself, captured by a hook on the
-    final norm during the same forward pass (the pass whose input was the `=` token).
+
+def _output_cache(out: Any) -> Any:
+    for name in ("cache", "past_key_values"):
+        cache = getattr(out, name, None)
+        if cache is not None:
+            return cache
+    raise RuntimeError("The model returned no cache; continuous batching needs use_cache=True outputs.")
+
+
+def _cache_layers(cache: Any) -> List[Any]:
+    layers = getattr(cache, "layers", None)
+    if not layers:
+        raise RuntimeError(f"{type(cache).__name__} has no `layers`; the row eviction is written for the per-layer "
+                           f"cache of transformers 5 (attention and linear-attention layers).")
+    return list(layers)
+
+
+def _zip_states(name: str, a: Any, b: Any, fn: Callable[..., torch.Tensor]) -> Any:
+    """`a` with each tensor `t` replaced by `fn(name, t)`, or by `fn(name, t, u)` with `b`'s matching tensor `u`
+    (`b` is `_UNPAIRED` for the first form), through the lists, tuples and dicts a layer may keep its states in."""
+    paired = b is not _UNPAIRED
+    if paired and (a is None) != (b is None):
+        raise RuntimeError(f"cache state `{name}` is set in only one of the merged batches")
+    if isinstance(a, torch.Tensor):
+        return fn(name, a, b) if paired else fn(name, a)
+    if isinstance(a, (list, tuple)):
+        if paired and len(a) != len(b):
+            raise RuntimeError(f"cache state `{name}` has {len(a)} entries in one batch and {len(b)} in the other")
+        out = [_zip_states(name, x, b[i] if paired else _UNPAIRED, fn) for i, x in enumerate(a)]
+        return out if isinstance(a, list) else tuple(out)
+    if isinstance(a, dict):
+        return {k: _zip_states(name, x, b[k] if paired else _UNPAIRED, fn) for k, x in a.items()}
+    return a
+
+
+def _map_cache_states(cache: Any, fn: Callable[..., torch.Tensor], other: Any = None) -> None:
+    """Replace every state tensor of every cache layer in place by `fn(attribute, t)`, or by `fn(attribute, t, u)`
+    pairing it with `other`'s tensor at the same layer and attribute.
+
+    Full-attention layers hold `keys`/`values` [batch, heads, seq, head_dim]; Gated DeltaNet layers hold fixed-size
+    conv and recurrent states [batch, ...]. Every state is batch-major."""
+    layers = _cache_layers(cache)
+    other_layers = None if other is None else _cache_layers(other)
+    if other_layers is not None and len(other_layers) != len(layers):
+        raise RuntimeError(f"caches with {len(layers)} and {len(other_layers)} layers cannot be merged")
+    for i, layer in enumerate(layers):
+        for name, value in list(vars(layer).items()):
+            paired = _UNPAIRED if other_layers is None else getattr(other_layers[i], name)
+            setattr(layer, name, _zip_states(name, value, paired, fn))
+
+
+def _is_seq_state(name: str) -> bool:
+    return name in ("keys", "values")
+
+
+class HFRowBackend:
+    """Continuous-batching rows over a Hugging Face model with its KV + linear-attention cache.
+
+    Rows are left-padded: `mask` [rows, cache_len] marks real tokens, positions count them, and new rows are prefilled
+    in their own cache and then concatenated (attention keys/values left-padded to a common length; the fixed-size
+    Gated DeltaNet states need no padding, and left padding never enters them since the prefill zeroes padded
+    inputs). Eviction selects rows in every state and trims padding columns no remaining row needs. Each row samples
+    from its own torch.Generator seeded with `Job.seed`, so its tokens do not depend on its batch-mates except
+    through bf16 numerics of the batched forward.
     """
 
     def __init__(
         self,
+        model: Any,
         tokenizer: Any,
-        batch_size: int,
-        prompt_len: int,
+        *,
         calc: str,
         eq_ids: Set[int],
-        eos_ids: Sequence[int],
-        think_close_id: Optional[int],
-        gate: Optional[GateProbe] = None,
-        hidden: Optional[Dict[str, torch.Tensor]] = None,
-        max_new_tokens: int = 0,
-        heartbeat_sec: float = 60.0,
+        gate: Optional[GateProbe],
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        device: torch.device,
     ) -> None:
-        self.max_new_tokens = max_new_tokens
-        self.heartbeat_sec = heartbeat_sec
-        self._t0 = self._last_beat = time.monotonic()
+        self.model = model
         self.tok = tokenizer
-        self.prompt_len = prompt_len
         self.calc = calc
         self.eq_ids = eq_ids
-        self.eos_ids = set(eos_ids)
-        self.think_close_id = think_close_id
         self.gate = gate
-        self.hidden = hidden
-        self.queue: List[Deque[int]] = [deque() for _ in range(batch_size)]
-        self.done = [False] * batch_size
-        self.fires = [0] * batch_size
-        self.gate_rejects = [0] * batch_size
-        self.spans: List[List[List[int]]] = [[] for _ in range(batch_size)]
-        self.injected_text: List[List[str]] = [[] for _ in range(batch_size)]
+        self.temperature = temperature
+        self.top_p = top_p
+        self.top_k = top_k
+        self.device = device
+        think_close_id = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
+        self.think_close_id = think_close_id if isinstance(think_close_id, int) and think_close_id >= 0 else None
+        self.cache_kw = _cache_kwarg(model)
+        self.cache: Any = None
+        self.mask: Optional[torch.Tensor] = None
+        self.ids: List[List[int]] = []
+        self.injectors: List[CalcInjector] = []
+        self.generators: List[torch.Generator] = []
+        self.calc_fires_done = 0
+        self.hidden: Dict[str, torch.Tensor] = {}
+        self._hook = None
+        if gate is not None:
 
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
-        gen_len = input_ids.shape[1] - self.prompt_len
-        now = time.monotonic()
-        if now - self._last_beat >= self.heartbeat_sec:
-            # Liveness for the launcher's stall watchdog: one line per minute while a batch decodes.
-            self._last_beat = now
-            print(f"[gen] step {gen_len}/{self.max_new_tokens} batch {input_ids.shape[0]} "
-                  f"calc_fires {sum(self.fires)} {now - self._t0:.0f}s", flush=True)
-        if gen_len <= 0 or self.calc == "off":
-            return scores
-        for b in range(input_ids.shape[0]):
-            if self.done[b]:
-                continue
-            last = int(input_ids[b, -1])
-            if last in self.eos_ids:
-                self.done[b] = True
-                continue
-            if self.queue[b]:
-                self._force(scores, b, self.queue[b].popleft())
-                continue
-            if last not in self.eq_ids:
-                continue
-            text = self.tok.decode(input_ids[b, self.prompt_len :].tolist(), skip_special_tokens=False)
-            if not calc_zone_allows(text):
-                continue
-            stripped = text.rstrip(" ")
-            if not stripped.endswith("="):
-                continue
-            res = extract_and_eval_expr(stripped)
-            if res is None:
-                continue
-            if self.gate is not None and self.hidden is not None and "last" in self.hidden:
-                if float(self.gate(self.hidden["last"][b : b + 1]).item()) <= 0.0:
-                    self.gate_rejects[b] += 1
-                    continue
-            inject = res[1] if text.endswith(" ") else f" {res[1]}"
-            ids = self.tok.encode(inject, add_special_tokens=False)
-            if not ids:
-                continue
-            self.spans[b].append([gen_len, gen_len + len(ids)])
-            self.injected_text[b].append(inject)
-            self.fires[b] += 1
-            self.queue[b].extend(ids)
-            self._force(scores, b, self.queue[b].popleft())
-        return scores
+            def _capture(_mod, _inp, out):
+                t = out[0] if isinstance(out, tuple) else out
+                self.hidden["last"] = t[:, -1, :].float()
 
-    @staticmethod
-    def _force(scores: torch.FloatTensor, b: int, tok: int) -> None:
-        scores[b, :] = float("-inf")
-        scores[b, tok] = 0.0
+            self._hook = find_final_norm(model).register_forward_hook(_capture)
+
+    def close(self) -> None:
+        if self._hook is not None:
+            self._hook.remove()
+            self._hook = None
+
+    def admit(self, jobs: Sequence[Job]) -> List[int]:
+        rendered = [render_generation_prompt(self.tok, j.prompt) for j in jobs]
+        enc = self.tok(rendered, return_tensors="pt", padding=True, add_special_tokens=False)
+        input_ids = enc["input_ids"].to(self.device)
+        mask = enc["attention_mask"].to(self.device)
+        positions = (mask.cumsum(-1) - 1).clamp_min(0)
+        out = self.model(input_ids=input_ids, attention_mask=mask, position_ids=positions, use_cache=True,
+                         logits_to_keep=1)
+        new_cache = _output_cache(out)
+        ids: List[List[int]] = [[] for _ in jobs]
+        injectors = [CalcInjector(self.tok, self.calc, self.eq_ids) for _ in jobs]
+        gens = [torch.Generator(device=self.device).manual_seed(j.seed) for j in jobs]
+        tokens = self._choose(out.logits[:, -1, :], ids, injectors, gens)
+        if self.cache is None:
+            self.cache, self.mask = new_cache, mask
+        else:
+            self._merge(new_cache, mask)
+        self.ids += ids
+        self.injectors += injectors
+        self.generators += gens
+        self._verify_cache_length()
+        return tokens
+
+    def step(self) -> List[int]:
+        last = torch.tensor([row[-1] for row in self.ids], device=self.device).unsqueeze(1)
+        positions = self.mask.sum(-1, keepdim=True)  # real tokens already cached = position of the fed token
+        self.mask = torch.cat([self.mask, self.mask.new_ones(self.mask.shape[0], 1)], dim=1)
+        out = self.model(input_ids=last, attention_mask=self.mask, position_ids=positions, use_cache=True,
+                         logits_to_keep=1, **{self.cache_kw: self.cache})
+        self.cache = _output_cache(out)
+        return self._choose(out.logits[:, -1, :], self.ids, self.injectors, self.generators)
+
+    def finish(self, row: int, ended_by_eos: bool) -> Dict[str, Any]:
+        ids = self.ids[row][:-1] if ended_by_eos else self.ids[row]
+        self.calc_fires_done += self.injectors[row].fires
+        return build_generation_record(self.tok, ids, ended_by_eos, self.injectors[row], self.think_close_id)
+
+    def evict(self, keep: Sequence[int]) -> None:
+        self.ids = [self.ids[i] for i in keep]
+        self.injectors = [self.injectors[i] for i in keep]
+        self.generators = [self.generators[i] for i in keep]
+        if not keep:
+            self.cache = self.mask = None
+            return
+        n_before = self.mask.shape[0]
+        idx = torch.tensor(list(keep), device=self.device, dtype=torch.long)
+        self.mask = self.mask.index_select(0, idx)
+        lead = int(self.mask.any(dim=0).int().argmax())  # leading columns that are padding in every kept row
+
+        def select(name: str, t: torch.Tensor) -> torch.Tensor:
+            if t.dim() == 0 or t.shape[0] != n_before:
+                raise RuntimeError(f"cache state `{name}` {tuple(t.shape)} is not batch-major over {n_before} rows")
+            t = t.index_select(0, idx)
+            return t[..., lead:, :] if lead and _is_seq_state(name) else t
+
+        _map_cache_states(self.cache, select)
+        self.mask = self.mask[:, lead:]
+        self._verify_cache_length()
+
+    def status(self) -> str:
+        fires = self.calc_fires_done + sum(inj.fires for inj in self.injectors)
+        length = 0 if self.mask is None else self.mask.shape[1]
+        return f"cache_len {length} calc_fires {fires}"
+
+    def _merge(self, new_cache: Any, new_mask: torch.Tensor) -> None:
+        """Append `new_cache`'s rows to the running cache, left-padding the shorter keys/values (and mask)."""
+        old_len, new_len = self.mask.shape[1], new_mask.shape[1]
+        length = max(old_len, new_len)
+
+        def concat(name: str, old: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
+            if _is_seq_state(name):
+                old = F.pad(old, (0, 0, length - old.shape[-2], 0))
+                new = F.pad(new, (0, 0, length - new.shape[-2], 0))
+            elif old.shape[1:] != new.shape[1:]:
+                raise RuntimeError(f"fixed-size cache state `{name}` differs between batches: {tuple(old.shape)} vs "
+                                   f"{tuple(new.shape)}; the cache layout is not the one the row merge is written for.")
+            return torch.cat([old, new], dim=0)
+
+        _map_cache_states(self.cache, concat, other=new_cache)
+        self.mask = torch.cat([F.pad(self.mask, (length - old_len, 0)), F.pad(new_mask, (length - new_len, 0))])
+
+    def _verify_cache_length(self) -> None:
+        """Every attention keys/values state spans exactly the mask's columns, and states are batch-major."""
+        rows, cols = self.mask.shape
+        seen: List[str] = []
+
+        def check(name: str, t: torch.Tensor) -> torch.Tensor:
+            if t.dim() == 0 or t.shape[0] != rows or (_is_seq_state(name) and t.shape[-2] != cols):
+                raise RuntimeError(f"cache state `{name}` {tuple(t.shape)} does not match the {rows} x {cols} mask")
+            seen.append(name)
+            return t
+
+        _map_cache_states(self.cache, check)
+        if not any(_is_seq_state(n) for n in seen):
+            raise RuntimeError("the cache holds no `keys`/`values` attention states; the row merge and padding trim "
+                               "are written for transformers 5 attention cache layers.")
+
+    def _choose(
+        self,
+        logits: torch.Tensor,
+        ids: List[List[int]],
+        injectors: Sequence[CalcInjector],
+        gens: Sequence[torch.Generator],
+    ) -> List[int]:
+        """Each row's next token: the calculator's forced token, else a sample (temperature, top-k, top-p) from the
+        row's own generator. The chosen token is appended to the row's ids."""
+        hidden = self.hidden.get("last") if self.gate is not None else None
+        chosen: List[Optional[int]] = []
+        for b, row in enumerate(ids):
+            gate_allows = None
+            if hidden is not None:
+                gate_allows = lambda b=b: float(self.gate(hidden[b : b + 1]).item()) > 0.0  # noqa: E731
+            chosen.append(injectors[b].forced_token(row, gate_allows))
+        to_sample = [b for b, t in enumerate(chosen) if t is None]
+        if to_sample:
+            sampled = self._sample(logits[to_sample].float(), [gens[b] for b in to_sample])
+            for b, t in zip(to_sample, sampled, strict=True):
+                chosen[b] = t
+        for row, t in zip(ids, chosen, strict=True):
+            row.append(t)
+        return chosen  # type: ignore[return-value]
+
+    def _sample(self, logits: torch.Tensor, gens: Sequence[torch.Generator]) -> List[int]:
+        scores = logits / self.temperature
+        if self.top_k > 0:  # exactly top_k candidates (HF also keeps ties with the k-th score)
+            vals, idx = scores.topk(min(self.top_k, scores.shape[-1]), dim=-1)
+        else:
+            vals, idx = scores.sort(dim=-1, descending=True)
+        if self.top_p < 1.0:
+            # HF top-p: drop the low tail whose cumulative probability is <= 1 - top_p; always keep the top token.
+            tail = vals.softmax(-1).flip(-1).cumsum(-1).flip(-1)
+            drop = tail <= 1.0 - self.top_p
+            drop[:, 0] = False
+            vals = vals.masked_fill(drop, float("-inf"))
+        probs = vals.softmax(-1)
+        picks = torch.cat([torch.multinomial(probs[i], 1, generator=g) for i, g in enumerate(gens)])
+        return idx.gather(1, picks.unsqueeze(1)).squeeze(1).tolist()
 
 
 @torch.no_grad()
-def generate_batch(
+def generate_stream(
     model: Any,
     tokenizer: Any,
-    prompts: Sequence[str],
+    jobs: Sequence[Job],
+    on_result: Any,
     *,
+    slots: int,
     calc: str,
     eq_ids: Set[int],
     eos_ids: Sequence[int],
@@ -356,86 +510,15 @@ def generate_batch(
     top_p: float,
     top_k: int,
     device: torch.device,
-) -> List[Dict[str, Any]]:
-    from transformers import LogitsProcessorList
-
-    rendered = [render_generation_prompt(tokenizer, p) for p in prompts]
-    enc = tokenizer(rendered, return_tensors="pt", padding=True, add_special_tokens=False)
-    input_ids = enc["input_ids"].to(device)
-    attention_mask = enc["attention_mask"].to(device)
-    prompt_len = input_ids.shape[1]
-    think_close_id = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
-    think_close_id = think_close_id if isinstance(think_close_id, int) and think_close_id >= 0 else None
-
-    hidden: Dict[str, torch.Tensor] = {}
-    handle = None
-    if gate is not None:
-
-        def _hook(_mod, _inp, out):
-            t = out[0] if isinstance(out, tuple) else out
-            hidden["last"] = t[:, -1, :].float()
-
-        handle = find_final_norm(model).register_forward_hook(_hook)
-
-    proc = CoprocessorLogitsProcessor(
-        tokenizer, len(prompts), prompt_len, calc, eq_ids, eos_ids, think_close_id, gate=gate, hidden=hidden,
-        max_new_tokens=max_new_tokens,
-    )
+) -> None:
+    """Generate `jobs` with continuous batching over `slots` rows; `on_result(job, record)` as each one ends."""
+    backend = HFRowBackend(model, tokenizer, calc=calc, eq_ids=eq_ids, gate=gate, temperature=temperature,
+                           top_p=top_p, top_k=top_k, device=device)
     try:
-        out = model.generate(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            max_new_tokens=max_new_tokens,
-            do_sample=True,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            eos_token_id=list(eos_ids),
-            pad_token_id=tokenizer.pad_token_id,
-            logits_processor=LogitsProcessorList([proc]),
-        )
+        run_continuous(jobs, backend, slots=slots, eos_ids=eos_ids, max_new_tokens=max_new_tokens,
+                       on_result=on_result)
     finally:
-        if handle is not None:
-            handle.remove()
-
-    eos_set = set(eos_ids)
-    results: List[Dict[str, Any]] = []
-    for b in range(len(prompts)):
-        ids = out[b, prompt_len:].tolist()
-        finished = False
-        for i, t in enumerate(ids):
-            if t in eos_set:
-                ids = ids[:i]
-                finished = True
-                break
-        gen_len = len(ids)
-        spans = clamp_token_spans(proc.spans[b], gen_len)
-        text = tokenizer.decode(ids, skip_special_tokens=True)
-        injected = sum(e - s for s, e in spans)
-        injected_char_spans = [
-            [
-                len(tokenizer.decode(ids[:s], skip_special_tokens=True)),
-                len(tokenizer.decode(ids[:e], skip_special_tokens=True)),
-            ]
-            for s, e in spans
-        ]
-        think_tokens = ids.index(think_close_id) if think_close_id is not None and think_close_id in ids else gen_len
-        results.append(
-            {
-                "text": text,
-                "finished": finished,
-                "gen_tokens": gen_len,
-                "injected_tokens": injected,
-                "sampled_tokens": gen_len - injected,
-                "think_tokens": think_tokens,
-                "calc_fires": proc.fires[b],
-                "gate_rejects": proc.gate_rejects[b],
-                "injected_token_spans": spans,
-                "injected_char_spans": injected_char_spans,
-                "injected_text": proc.injected_text[b],
-            }
-        )
-    return results
+        backend.close()
 
 
 # =============================================================================
@@ -481,7 +564,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--per-tier", type=int, default=DEFAULT_PER_TIER, help="Problems per tier (3 tiers).")
     ap.add_argument("--limit", type=int, default=None, help="Smoke test: keep the first N problems of each tier.")
     ap.add_argument("--max-new-tokens", type=int, default=16384)
-    ap.add_argument("--batch-size", type=int, default=75, help="75 fits a B200 at 16k tokens; use ~25 on 80 GB GPUs.")
+    ap.add_argument(
+        "--batch-size",
+        type=int,
+        default=75,
+        help="Decode slots (continuous batching: a finished sequence's slot is refilled). 75 fits a B200 at 16k "
+        "tokens; use ~25 on 80 GB GPUs.",
+    )
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     ap.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
     ap.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
@@ -492,7 +581,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--out-preds",
         type=Path,
         default=None,
-        help="Per-problem JSONL, appended and fsynced as each batch finishes; a rerun with the same config resumes.",
+        help="Per-problem JSONL, appended and fsynced as each problem finishes; a rerun with the same config resumes.",
     )
     ap.add_argument(
         "--restart",
@@ -539,12 +628,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
         print(json.dumps({"gate_probe": gate_metrics}, indent=2), flush=True)
 
-    def generate(prompts: Sequence[str], batch_seed: int) -> List[Dict[str, Any]]:
-        set_seed(batch_seed)
-        return generate_batch(
+    def generate(jobs: Sequence[Job], on_result) -> None:
+        generate_stream(
             model,
             tokenizer,
-            prompts,
+            jobs,
+            on_result,
+            slots=args.batch_size,
             calc=args.calc,
             eq_ids=eq_ids,
             eos_ids=eos_ids,
@@ -562,7 +652,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     result = run_eval(
         records,
         args.seeds,
-        args.batch_size,
         generate,
         config,
         out_preds=args.out_preds,
@@ -618,7 +707,6 @@ def dump_offline_grpo(tokenizer: Any, records, args, config, generate, t_start: 
     summary = run_rollouts(
         records,
         args.num_generations,
-        max(1, args.batch_size // args.num_generations),
         args.seeds[0],
         generate,
         group_fn,

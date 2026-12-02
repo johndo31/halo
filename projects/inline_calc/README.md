@@ -130,11 +130,18 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
   `AutoModelForImageTextToText` (as Halo does) and fails if text weights are missing.
 - The same tokenizer and chat template (the base model's) are used for every arm.
 - `--limit N` keeps N problems per tier for a smoke run.
-- `--out-preds` rows are appended and fsynced as each batch finishes, with a `<file>.config.json` sidecar
+- Generation uses continuous batching (`continuous_batching.py`): up to `--batch-size` sequences decode together;
+  a sequence leaves the batch the step it ends (EOS or budget), its row is scored and saved at once, and queued
+  problems are prefilled into the freed slots (once a quarter of the slots are free). Problems run seed by seed,
+  longest-expected tier first (assembly, trig3d, stackup), then longer prompts, so the tail of a run is short.
+  Each sequence samples from its own generator seeded by (seed, problem id[, generation]), so its output does not
+  depend on which problems share its batch, except through bf16 numerics of the batched forward pass. Results are
+  therefore not token-identical to the earlier static-batch runs, whose seeds were per batch.
+- `--out-preds` rows are appended and fsynced as each problem finishes, with a `<file>.config.json` sidecar
   holding the config fingerprint (model, calculator arm, split, problem-set digest, sampling, budget, protocol
   version). A rerun with the same config skips the (seed, problem) pairs already saved and rebuilds the summary
   JSON from the file; a different config is refused (`--restart` archives the old files as `*.stale-<time>`).
-  Each batch's seed is fixed by its position, so a resumed run samples as an uninterrupted one would.
+  Each problem's seed is fixed by (seed, problem id), so a resumed run samples as an uninterrupted one would.
   `--dump-offline-grpo` resumes the same way, per prompt group (`<out>.progress.jsonl` is the source of truth).
 
 The headline comparison is base vs trained with the calculator on (the same command for both); the calc-off
@@ -144,7 +151,7 @@ The predictions JSONL also records the injected strings (`injected_text`) per pr
 
 GPU: RTX PRO 6000 (96 GB; `hardware: RTX 6000 PRO` in `competition/submission.yaml`). On the same 15 smoke
 problems it generated about 180 tokens/s against about 133 on a B200, at $3.39/h against $7.49/h on Modal.
-Runtime estimate for a full arm (not measured yet): Hugging Face `generate` at batch 32 on the RTX PRO 6000
+Runtime estimate for a full arm (not measured yet): continuous batching with 32 slots on the RTX PRO 6000
 (75 on a B200; table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`). The KV cache costs about
 0.6 GB per sequence at 16k tokens, so batch 32 needs about 40 GB with the weights. The base model thinks
 long, so a batch runs close to the 16k cap: roughly 30 to 60 minutes per seed, about 1.5 to 3 hours per base
@@ -153,14 +160,38 @@ results and markers carry the GPU type in their names (`smoke_n2_rtxpro6000_base
 
 ## Running on Modal
 
-Every command runs the chain in a small remote orchestrator, so with `--detach` it continues when this machine
-sleeps or disconnects. Run from the repository root:
+The chain runs in a small remote orchestrator. For unattended runs, deploy the app once and spawn the
+orchestrator on it: the launcher prints a call ID and exits at once, and the orchestrator and every GPU call it
+makes run on Modal independently of this machine (sleep, disconnect and exit do not matter). Run from the
+repository root, with the Python that has `modal` installed:
 
 ```bash
-modal run --detach projects/inline_calc/run_modal.py --stage smoke                      # 2 problems/tier, base, calc off+on
-modal run --detach projects/inline_calc/run_modal.py --stage smoke --smoke-per-tier 5
-modal run --detach projects/inline_calc/run_modal.py --stage all --hf-user Johndo3     # data, base eval, SFT, GRPO r1, eval
+modal deploy projects/inline_calc/run_modal.py                                  # once, and after every code change
+python projects/inline_calc/run_modal.py launch --stage smoke                   # 2 problems/tier, base, calc off+on
+python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
+python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3   # data, base eval, SFT, GRPO r1, eval
 ```
+
+`launch` takes the same flags as before (`--stage`, `--hf-user`, `--round-idx`, `--model-tag`, `--smoke-per-tier`,
+`--calib-per-tier`, `--force`, `--public`, `--stall-min`, `--commit-min`, `--timeout-min`, `--batch-size`) and runs
+**the code of the last `modal deploy`**, so redeploy after editing anything in this folder.
+
+**GPU type.** A deploy bakes `INLINE_CALC_GPU` into the functions, so each GPU type is its own app,
+`halo-inline-calc-<gpu>` (default `halo-inline-calc-rtxpro6000`). To use another GPU, deploy and launch with the
+same variable: `INLINE_CALC_GPU=B200 modal deploy ...`, then `INLINE_CALC_GPU=B200 python ... launch ...`.
+Launching a GPU type that is not deployed fails with a hint.
+
+**One run per step.** At start the orchestrator locks every step of its plan (Modal Dict `halo-inline-calc-locks`,
+shared by all GPU apps because they share the Volume) and refreshes the locks every minute. If another live call
+holds any of them (heartbeat under 10 minutes old), the new orchestrator refuses before starting anything, so a
+double launch never runs duplicate GPU work; wait for or cancel the first call. Locks are released when the
+orchestrator ends (also on failure or cancel); a lock whose heartbeat is older than 10 minutes is stale and taken
+over. A stage that overlaps a running one (for example `eval` during `all`) is refused too.
+
+**Interactive (tied to this machine).** `modal run projects/inline_calc/run_modal.py --stage smoke ...` still works
+with the same flags, but it is an ephemeral app bound to this session: if the Mac sleeps, disconnects or the
+client exits, Modal cancels the orchestrator and then its GPU call, even with `--detach` (which keeps only the
+last triggered function alive). Use it only for quick runs you watch.
 
 **Resume.** Rerun the same command. Finished steps are skipped (each writes `markers/<step>.done.json` with its
 config fingerprint), evaluation and rollouts continue from the saved rows, and SFT/GRPO continue from the
@@ -180,13 +211,18 @@ Usage and limits) is the final backstop: set it before a long run.
 **Progress.**
 
 ```bash
-modal app list                                        # is halo-inline-calc running? note its ap-... ID
-modal app logs ap-XXXX -f                             # live log: [run]/[skip]/[done], per-batch progress, heartbeats
+python projects/inline_calc/run_modal.py status fc-XXXX   # running / finished / failed, plus held step locks
+modal app list                                        # deployed halo-inline-calc-<gpu> and its running tasks
+modal app logs halo-inline-calc-rtxpro6000 -f         # live log of all calls: [run]/[skip]/[done], progress, heartbeats
+modal app logs halo-inline-calc-rtxpro6000 --function-call fc-XXXX   # the orchestrator's own log only
 modal volume ls halo-runs inline_calc/markers         # finished (*.done.json) and started steps
 modal volume ls halo-runs inline_calc/evals
 modal volume get halo-runs inline_calc/evals/base_on.json -   # summary so far ("complete": false while running)
-modal app stop ap-XXXX                                # stop it; a rerun resumes
+python projects/inline_calc/run_modal.py cancel fc-XXXX   # stop one chain (its GPU call goes with it); a rerun resumes
+modal app stop halo-inline-calc-rtxpro6000            # stop everything in that app; undeploys it (deploy again to launch)
 ```
+
+For a `modal run` session, use its `ap-...` ID from `modal app list` with `modal app logs` / `modal app stop`.
 
 ## Tests (CPU, no GPU, no model download except the chat template)
 
@@ -197,6 +233,8 @@ python3 test_geo_bench.py        # benchmark, verifier, adversarial cases, long-
 python3 test_chat_template.py    # SFT and GRPO rows render one think block under the real template
 python3 test_inline_fixes.py     # result precision, where the calculator fires, assembly answer format, loss mask
 python3 test_resume.py           # durable JSONL, fingerprints, stage markers, stall watchdog, eval/rollout resume
+python3 test_continuous_batching.py        # scheduler with a stub model: eviction, immediate saves, refills, order
+python3 test_continuous_batching_torch.py  # in the image: tiny qwen3_5, batched rows == decoding alone (skips w/o torch)
 ```
 
 ## Known limitations

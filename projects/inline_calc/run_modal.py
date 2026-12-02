@@ -5,8 +5,14 @@ files on the Modal Volume `halo-runs` (see human-docs/modal.md). Secrets are ref
 the Modal secret `huggingface-secret` must define `HF_TOKEN` (attached to stages that upload to the Hub).
 
 Cost safety and restartability:
-- The chain runs in a small remote CPU function (`orchestrate`), so with `modal run --detach` it keeps going
-  when the local machine sleeps or disconnects.
+- The chain runs in a small remote CPU function (`orchestrate`). Launched as a spawned call of the DEPLOYED app
+  (`launch` below), the orchestrator and every GPU call it makes are independent of the local machine: the
+  launcher exits at once and nothing depends on it. `modal run` (ephemeral app) is tied to the local session:
+  even with `--detach`, Modal keeps only the last triggered function alive after the client disconnects, so it
+  cancels the orchestrator and then its GPU call when this machine sleeps. Use it only for quick interactive runs.
+- One orchestrator per step at a time: at start the orchestrator takes a lock (Modal Dict `halo-inline-calc-locks`)
+  on every step key of its plan, refreshed every minute. If another live call holds one (heartbeat under 10 min
+  old), it refuses before starting anything; a lock whose heartbeat is older is stale and taken over.
 - Every child command runs under a stall watchdog: no output and no progress-file update for `--stall-min`
   minutes (default 15) kills it and fails the GPU function at once. Each step has its own timeout
   (TIMEOUT_MIN; `--timeout-min` overrides it for every step of the run).
@@ -15,14 +21,20 @@ Cost safety and restartability:
   step writes a DONE marker with its config fingerprint. Rerunning a command resumes where it stopped; a
   finished step is a no-op unless `--force`; a changed config is refused instead of mixed.
 
-Run from the repository root (README.md: resuming, monitoring):
-    modal run --detach projects/inline_calc/run_modal.py --stage smoke                  # base model, 2 problems/tier
-    modal run --detach projects/inline_calc/run_modal.py --stage data --hf-user Johndo3
-    modal run --detach projects/inline_calc/run_modal.py --stage sft
-    modal run --detach projects/inline_calc/run_modal.py --stage grpo --round-idx 1
-    modal run --detach projects/inline_calc/run_modal.py --stage eval --model-tag grpo-r1
-    modal run --detach projects/inline_calc/run_modal.py --stage publish --model-tag grpo-r1 --hf-user Johndo3
-    modal run --detach projects/inline_calc/run_modal.py --stage all --hf-user Johndo3
+Run from the repository root (README.md: resuming, monitoring), with the Python that has `modal` installed:
+    modal deploy projects/inline_calc/run_modal.py              # after every code change; bakes in INLINE_CALC_GPU
+    python projects/inline_calc/run_modal.py launch --stage smoke                  # base model, 2 problems/tier
+    python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
+    python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3
+    python projects/inline_calc/run_modal.py launch --stage sft
+    python projects/inline_calc/run_modal.py launch --stage grpo --round-idx 1
+    python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1
+    python projects/inline_calc/run_modal.py launch --stage publish --model-tag grpo-r1 --hf-user Johndo3
+    python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3
+    python projects/inline_calc/run_modal.py status fc-XXXX     # running / finished / failed, plus held step locks
+    python projects/inline_calc/run_modal.py cancel fc-XXXX     # cancel the chain (and its GPU call)
+Interactive, tied to this machine's session (same flags):
+    modal run projects/inline_calc/run_modal.py --stage smoke
 """
 
 from __future__ import annotations
@@ -33,6 +45,8 @@ import os
 import re
 import shutil
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -90,7 +104,15 @@ TIMEOUT_MIN: Dict[str, int] = {
 }
 ORCHESTRATOR_TIMEOUT_S = 24 * 3600  # Modal's maximum; the orchestrator only waits (0.25 CPU)
 
-app = modal.App("halo-inline-calc")
+# A deploy bakes GPU into every GPU function, so each GPU type is its own deployed app: switching GPU means
+# `INLINE_CALC_GPU=<type> modal deploy ...` once, then launching with the same INLINE_CALC_GPU.
+APP_NAME = f"halo-inline-calc-{GPU_TAG.rstrip('_')}"
+# Step locks are shared by all GPU apps (they share the Volume, its markers and its output files).
+LOCK_DICT_NAME = "halo-inline-calc-locks"
+LOCK_HEARTBEAT_S = 60
+LOCK_STALE_S = 10 * 60
+
+app = modal.App(APP_NAME)
 
 # Halo files patched in this checkout for offline-GRPO `completion_loss_mask` support (must overlay `/workspace`).
 PATCHED_HALO_FILES = (
@@ -128,6 +150,7 @@ for _rel in PATCHED_HALO_FILES:
 
 volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 hf_secret = modal.Secret.from_name(HF_SECRET_NAME)
+locks = modal.Dict.from_name(LOCK_DICT_NAME, create_if_missing=True)
 
 
 # -------------------------------------------------------------------------------------------------
@@ -487,34 +510,148 @@ def _is_done(key: str, cfg: Dict[str, Any]) -> bool:
     return stage_status(Path(MARKERS), key, config_fingerprint(cfg)) == "done"
 
 
+# -------------------------------------------------------------------------------------------------
+# Step locks: no two live orchestrators run the same step (simplest safe rule: refuse, do not wait)
+# -------------------------------------------------------------------------------------------------
+
+
+def _plan_keys(plan: List[Dict[str, Any]]) -> List[str]:
+    return [a["key"] for s in plan for a in s.get("arms", [])] + [s["key"] for s in plan if "key" in s]
+
+
+def _release_locks(keys: List[str], owner: str) -> None:
+    for key in keys:
+        try:
+            cur = locks.get(key)
+            if isinstance(cur, dict) and cur.get("owner") == owner:
+                locks.pop(key, None)
+        except Exception as e:  # noqa: BLE001 - a lock left behind goes stale after LOCK_STALE_S
+            print(f"[lock] could not release {key}: {e}", flush=True)
+
+
+def _acquire_locks(keys: List[str], owner: str, stage: str) -> List[str]:
+    """Lock every step key of the plan for `owner`, or raise without holding any. A lock is live while its
+    heartbeat is under LOCK_STALE_S old; an older one (its orchestrator died without releasing) is taken over."""
+    held: List[str] = []
+    try:
+        for key in keys:
+            now = time.time()
+            rec = {"owner": owner, "stage": stage, "app": APP_NAME, "started_unix": now, "heartbeat_unix": now}
+            if not locks.put(key, rec, skip_if_exists=True):
+                cur = locks.get(key) or {}
+                age = now - float(cur.get("heartbeat_unix", 0))
+                if age < LOCK_STALE_S:
+                    raise RuntimeError(
+                        f"step {key} is already being run by {cur.get('owner')} (stage {cur.get('stage')}, "
+                        f"{cur.get('app')}, heartbeat {age:.0f}s ago). Refusing to run it twice: wait for that call, "
+                        f"or cancel it (`python {PROJECT}/run_modal.py cancel {cur.get('owner')}`).")
+                print(f"[lock] {key}: taking over stale lock of {cur.get('owner')} (heartbeat {age:.0f}s ago)",
+                      flush=True)
+                locks.pop(key, None)
+                if not locks.put(key, rec, skip_if_exists=True):
+                    raise RuntimeError(f"step {key}: another orchestrator took its stale lock first; refusing")
+            held.append(key)
+    except BaseException:
+        _release_locks(held, owner)
+        raise
+    return held
+
+
+def _heartbeat(keys: List[str], owner: str, stop: threading.Event) -> None:
+    while not stop.wait(LOCK_HEARTBEAT_S):
+        for key in keys:
+            try:
+                cur = locks.get(key)
+                if isinstance(cur, dict) and cur.get("owner") == owner:
+                    locks.put(key, {**cur, "heartbeat_unix": time.time()})
+            except Exception as e:  # noqa: BLE001 - retried on the next beat
+                print(f"[lock] heartbeat for {key} failed: {e}", flush=True)
+
+
 @app.function(image=image, cpu=0.25, volumes={VOL: volume}, timeout=ORCHESTRATOR_TIMEOUT_S)
 def orchestrate(stage: str, params: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
     """Run a stage's steps in order. Finished steps are skipped here, so no GPU container starts for them; a step
-    that raises (stall, timeout, error) stops the chain."""
-    _ensure_dirs()
-    for step in build_plan(stage, params):
-        volume.reload()  # see markers committed by the step functions
-        timeout_min = int(opts["timeout_min"]) or TIMEOUT_MIN[step["kind"]]
-        fn = STEP_FUNCTIONS[step["fn"]].with_options(timeout=timeout_min * 60)
-        if step["fn"] == "eval_arms":
-            todo = [a for a in step["arms"] if force or not _is_done(a["key"], a["cfg"])]
-            for a in step["arms"]:
-                if a not in todo:
-                    print(f"[skip] {a['key']}: done", flush=True)
-            if todo:
-                print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min)", flush=True)
-                fn.remote(todo, force, opts)
-            continue
-        if not force and _is_done(step["key"], step["cfg"]):
-            print(f"[skip] {step['key']}: done", flush=True)
-            continue
-        print(f"[run] {step['key']} (timeout {timeout_min} min)", flush=True)
-        fn.remote(step["key"], step["cfg"], force, opts)
-    print(f"[stage {stage}] complete", flush=True)
+    that raises (stall, timeout, error) stops the chain. Refuses at once if another live call runs any of its steps."""
+    # Fingerprints come from the code in this image (what actually runs), not from the launching machine.
+    params = {**params, **_code_shas(Path(REPO) / PROJECT)}
+    plan = build_plan(stage, params)
+    owner = modal.current_function_call_id() or f"local-{os.getpid()}"
+    held = _acquire_locks(_plan_keys(plan), owner, stage)
+    print(f"[lock] {owner} holds {held}", flush=True)
+    stop = threading.Event()
+    threading.Thread(target=_heartbeat, args=(held, owner, stop), daemon=True).start()
+    try:
+        _ensure_dirs()
+        for step in plan:
+            volume.reload()  # see markers committed by the step functions
+            timeout_min = int(opts["timeout_min"]) or TIMEOUT_MIN[step["kind"]]
+            fn = STEP_FUNCTIONS[step["fn"]].with_options(timeout=timeout_min * 60)
+            if step["fn"] == "eval_arms":
+                todo = [a for a in step["arms"] if force or not _is_done(a["key"], a["cfg"])]
+                for a in step["arms"]:
+                    if a not in todo:
+                        print(f"[skip] {a['key']}: done", flush=True)
+                if todo:
+                    print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min)", flush=True)
+                    fn.remote(todo, force, opts)
+                continue
+            if not force and _is_done(step["key"], step["cfg"]):
+                print(f"[skip] {step['key']}: done", flush=True)
+                continue
+            print(f"[run] {step['key']} (timeout {timeout_min} min)", flush=True)
+            fn.remote(step["key"], step["cfg"], force, opts)
+        print(f"[stage {stage}] complete", flush=True)
+    finally:
+        stop.set()
+        _release_locks(held, owner)
 
 
-def _local_sha(name: str) -> str:
-    return hashlib.sha256((LOCAL_PROJECT_DIR / name).read_bytes()).hexdigest()[:16]
+# -------------------------------------------------------------------------------------------------
+# Launchers
+# -------------------------------------------------------------------------------------------------
+
+
+def _code_shas(project_dir: Path) -> Dict[str, str]:
+    def sha(name: str) -> str:
+        return hashlib.sha256((project_dir / name).read_bytes()).hexdigest()[:16]
+
+    return {
+        "sft_yaml_sha": sha("sft_mimo_9b.yaml"),
+        "grpo_yaml_sha": sha("grpo_mimo_9b.yaml"),
+        "bench_sha": sha("geo_bench.py"),
+        "gen_sha": sha("generate_dataset.py"),
+    }
+
+
+def _make_args(
+    stage: str = "smoke",
+    hf_user: str = "",
+    round_idx: int = 1,
+    model_tag: str = "grpo-r1",
+    smoke_per_tier: int = 2,
+    calib_per_tier: int = 10,
+    force: bool = False,
+    public: bool = False,
+    stall_min: float = 15.0,
+    commit_min: float = 5.0,
+    timeout_min: int = 0,
+    batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
+    The defaults here are the CLI defaults of both launchers."""
+    params = {
+        "hf_user": hf_user,
+        "private": not public,
+        "round_idx": round_idx,
+        "model_tag": model_tag,
+        "smoke_per_tier": smoke_per_tier,
+        "calib_per_tier": calib_per_tier,
+    }
+    opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size}
+    plan = build_plan(stage, {**params, **_code_shas(LOCAL_PROJECT_DIR)})
+    print(f"[plan] {stage} on {GPU} ({APP_NAME}): {[s.get('key') or [a['key'] for a in s['arms']] for s in plan]}",
+          flush=True)
+    return params, opts
 
 
 @app.local_entrypoint()
@@ -532,19 +669,71 @@ def main(
     timeout_min: int = 0,
     batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
 ) -> None:
-    params = {
-        "hf_user": hf_user,
-        "private": not public,
-        "round_idx": round_idx,
-        "model_tag": model_tag,
-        "smoke_per_tier": smoke_per_tier,
-        "calib_per_tier": calib_per_tier,
-        "sft_yaml_sha": _local_sha("sft_mimo_9b.yaml"),
-        "grpo_yaml_sha": _local_sha("grpo_mimo_9b.yaml"),
-        "bench_sha": _local_sha("geo_bench.py"),
-        "gen_sha": _local_sha("generate_dataset.py"),
-    }
-    opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size}
-    plan = build_plan(stage, params)  # rejects a bad stage before anything starts
-    print(f"[plan] {stage}: {[s.get('key') or [a['key'] for a in s['arms']] for s in plan]}", flush=True)
+    """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
+    disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
+    params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
+                              stall_min, commit_min, timeout_min, batch_size)
+    print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
+          f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)
+
+
+def _cli() -> None:
+    """`launch` (spawn on the deployed app and exit), `status <fc-id>`, `cancel <fc-id>`. No ephemeral app."""
+    import argparse  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    ap = argparse.ArgumentParser(prog=f"python {PROJECT}/run_modal.py")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    la = sub.add_parser("launch", help=f"spawn the orchestrator on the deployed app {APP_NAME} and exit")
+    for name, prm in inspect.signature(_make_args).parameters.items():
+        flag = "--" + name.replace("_", "-")
+        if isinstance(prm.default, bool):
+            la.add_argument(flag, action="store_true", dest=name)
+        else:
+            la.add_argument(flag, type=type(prm.default), default=prm.default, dest=name)
+    for name, text in (("status", "state of a launched call, plus held step locks"),
+                       ("cancel", "cancel a launched call (its GPU call is cancelled with it)")):
+        sub.add_parser(name, help=text).add_argument("call_id")
+    a = ap.parse_args()
+
+    if a.cmd == "launch":
+        kw = {k: v for k, v in vars(a).items() if k != "cmd"}
+        params, opts = _make_args(**kw)
+        try:
+            fn = modal.Function.from_name(APP_NAME, "orchestrate")
+            call = fn.spawn(a.stage, params, a.force, opts)
+        except modal.exception.NotFoundError as e:
+            raise SystemExit(f"{e}\nDeploy first: INLINE_CALC_GPU={GPU} modal deploy {PROJECT}/run_modal.py") from None
+        cid = call.object_id
+        print(f"[launched] {cid} on deployed app {APP_NAME} (runs the code of the last `modal deploy`)")
+        print(f"  status: python {PROJECT}/run_modal.py status {cid}")
+        print(f"  logs:   modal app logs {APP_NAME} -f      (or --function-call {cid} for the orchestrator only)")
+        print(f"  stop:   python {PROJECT}/run_modal.py cancel {cid}")
+        return
+
+    call = modal.FunctionCall.from_id(a.call_id)
+    if a.cmd == "cancel":
+        call.cancel()
+        held = [k for k, v in locks.items() if isinstance(v, dict) and v.get("owner") == a.call_id]
+        _release_locks(held, a.call_id)
+        print(f"[cancelled] {a.call_id}; released locks {held}")
+        return
+    try:
+        call.get(timeout=0)
+        print(f"{a.call_id}: finished")
+    except modal.exception.FunctionTimeoutError as e:  # the orchestrator itself hit its timeout
+        print(f"{a.call_id}: ended with FunctionTimeoutError: {e}")
+    except (TimeoutError, modal.exception.TimeoutError):  # get(timeout=0) found no result yet
+        print(f"{a.call_id}: running")
+    except Exception as e:  # noqa: BLE001 - the call's own error, or cancelled / expired
+        print(f"{a.call_id}: ended with {type(e).__name__}: {e}")
+    now = time.time()
+    for k, v in locks.items():
+        if isinstance(v, dict):
+            print(f"  lock {k}: {v.get('owner')} stage={v.get('stage')} {v.get('app')} "
+                  f"heartbeat {now - float(v.get('heartbeat_unix', 0)):.0f}s ago")
+
+
+if __name__ == "__main__":
+    _cli()
