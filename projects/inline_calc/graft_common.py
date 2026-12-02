@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from geo_bench import TIERS, generate_tier
 from calc_reward import completion_message
+from train_phrasing import training_prompt
 
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
 
@@ -89,11 +90,16 @@ def build_eval_records(
     per_tier: int = DEFAULT_PER_TIER,
     limit: Optional[int] = None,
     tiers: Sequence[str] = TIERS,
+    train_phrasing: bool = False,
 ) -> List[Dict[str, Any]]:
     """The benchmark split as eval records, generated in-process (identical to generate_dataset.py's split).
 
     `limit` keeps the first `limit` problems of each tier, so a smoke run still covers every tier.
+    `train_phrasing` re-words each prompt with the SFT data's training phrasings (`train_phrasing.py`), for
+    GRPO rollouts on the train split; refused for the test split, whose wording stays the benchmark's.
     """
+    if train_phrasing and split == "test":
+        raise ValueError("train_phrasing is for train/val prompts only; the test split keeps the benchmark wording")
     records: List[Dict[str, Any]] = []
     for tier in tiers:
         problems = generate_tier(tier, split=split, count=per_tier)
@@ -105,7 +111,7 @@ def build_eval_records(
                     "id": p.id,
                     "tier": p.tier,
                     "subtype": p.subtype,
-                    "prompt": p.prompt,
+                    "prompt": training_prompt(p)[1] if train_phrasing else p.prompt,
                     "verifier_meta": p.verifier_meta,
                 }
             )

@@ -448,7 +448,8 @@ def grpo_rollouts(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, An
     cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", init, "--calc", "on", "--split", "train",
            "--per-tier", str(cfg["per_tier"]), "--num-generations", str(cfg["num_generations"]),
            "--max-new-tokens", str(cfg["max_new_tokens"]), "--seeds", str(cfg["seed"]),
-           "--batch-size", str(_batch_size(opts)), "--dump-offline-grpo", rollouts, *_calc_guard_args(cfg)]
+           "--batch-size", str(_batch_size(opts)), "--dump-offline-grpo", rollouts, "--train-phrasing",
+           *_calc_guard_args(cfg)]
     if force:
         cmd.append("--restart")
     _run(cmd, opts, progress_paths=(str(Path(rollouts).with_suffix(".progress.jsonl")),))
@@ -609,7 +610,9 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         raise SystemExit("--hold-min applies to --stage gpucheck only, and must be >= 0")
     # The generator digests make a finished data or eval step stale (refused, rerun with --force) when the
     # benchmark changes, instead of being skipped as done with problems from an older benchmark.
-    data_cfg = {"n_train": 1200, "n_val": 150, "n_test": 150, "bench_sha": p["bench_sha"], "gen_sha": p["gen_sha"]}
+    # phrasing_sha: the training prompt wordings (train_phrasing.py) of the SFT rows and of the rollout prompts.
+    data_cfg = {"n_train": 1200, "n_val": 150, "n_test": 150, "bench_sha": p["bench_sha"], "gen_sha": p["gen_sha"],
+                "phrasing_sha": p["phrasing_sha"]}
     data = [{"fn": "prep_data", "kind": "data", "key": "data", "cfg": data_cfg}]
     if hf_user:
         data.append({"fn": "upload_file", "kind": "upload", "key": f"upload-sft-data-{hf_user}",
@@ -621,6 +624,7 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         init_tag = "sft" if r == 1 else f"grpo-r{r - 1}"
         roll = {"round_idx": r, "init_tag": init_tag, "per_tier": 150, "num_generations": 8, "max_new_tokens": 8192,
                 "seed": 100 + r, "rollouts": f"{DATA}/offline_grpo_r{r}.jsonl", "bench_sha": p["bench_sha"],
+                "phrasing_sha": p["phrasing_sha"],
                 **_protocol_cfg("on")}
         steps = [{"fn": "grpo_rollouts", "kind": "rollouts", "key": f"rollouts-r{r}", "cfg": roll}]
         if hf_user:
@@ -992,6 +996,7 @@ def _code_shas(project_dir: Path) -> Dict[str, str]:
         "grpo_yaml_sha": sha("grpo_mimo_9b.yaml"),
         "bench_sha": sha("geo_bench.py"),
         "gen_sha": sha("generate_dataset.py"),
+        "phrasing_sha": sha("train_phrasing.py"),
         "ood_sha": sha("ood_eval.py"),
         # Everything the GPU self-check exercises: a change to any of it makes `--stage gpucheck` run again.
         "gpucheck_sha": hashlib.sha256("".join(sha(n) for n in GPUCHECK_FILES).encode()).hexdigest()[:16],

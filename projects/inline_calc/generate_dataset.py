@@ -7,7 +7,9 @@ rows whose assistant turn carries the reasoning in `reasoning_content` and only 
 `<answer>...</answer>` in `content`. The model's chat template renders that as
 `<think>` + reasoning + `</think>` + answer, i.e. exactly one think block. The reasoning
 invokes `calc_coprocessor` inline (`<expr> = <exact_result>`) and accepts the exact
-results without self-doubt or recheck loops.
+results without self-doubt or recheck loops. The SFT user prompt is re-worded per problem by
+`train_phrasing.training_prompt` (about 30% keep the geo_bench wording); the benchmark split files
+and the test split keep the geo_bench prompts unchanged.
 
 Usage (from the repository root):
     python3 projects/inline_calc/generate_dataset.py --out data/inline_calc \\
@@ -32,6 +34,7 @@ from geo_bench import (
     verify_prediction,
 )
 from calc_coprocessor import eval_parametric_expr, extract_and_eval_expr
+from train_phrasing import phrasing_sha, training_prompt
 
 
 def _eval_inline(expr: str) -> Tuple[str, str]:
@@ -566,14 +569,18 @@ def render_completion_text(reasoning: str, answer: str) -> str:
 
 
 def build_sft_row(problem: GeoProblem) -> Tuple[Dict[str, Any], int, int]:
-    """One Halo SFT chat row: user prompt, assistant reasoning_content + answer-only content."""
+    """One Halo SFT chat row (train or val problem): the user prompt in its training phrasing
+    (`train_phrasing.training_prompt`), assistant reasoning_content + answer-only content. The trace does not
+    depend on the wording."""
     reasoning, answer, eq_calls = build_sft_trace(problem)
+    style, prompt = training_prompt(problem)
     row = {
         "id": problem.id,
         "tier": problem.tier,
         "subtype": problem.subtype,
+        "prompt_style": style,
         "messages": [
-            {"role": "user", "content": problem.prompt},
+            {"role": "user", "content": prompt},
             {
                 "role": "assistant",
                 "reasoning_content": sft_reasoning_text(reasoning),
@@ -636,11 +643,13 @@ def generate_all(
         p = out_dir / f"{name}.jsonl"
         total_eq_calls = 0
         total_chars = 0
+        styles: Dict[str, int] = {}
         with p.open("w", encoding="utf-8") as f:
             for prob in probs:
                 rec, eq_calls, n_chars = build_sft_row(prob)
                 total_eq_calls += eq_calls
                 total_chars += n_chars
+                styles[rec["prompt_style"]] = styles.get(rec["prompt_style"], 0) + 1
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         split_files[name] = p
         sft_stats[name] = {
@@ -649,11 +658,13 @@ def generate_all(
             "total_coprocessor_eq_calls": total_eq_calls,
             "mean_coprocessor_eq_calls": round(total_eq_calls / max(1, len(probs)), 3),
             "mean_assistant_chars": round(total_chars / max(1, len(probs)), 1),
+            "prompt_styles": dict(sorted(styles.items())),
         }
 
     manifest = {
         "counts": {"train": len(train_probs), "val": len(val_probs), "test": len(test_probs)},
         "zero_overlap_verified": True,
+        "prompt_phrasing_sha": phrasing_sha(),
         "sft_stats": sft_stats,
         "files": {k: {"path": str(v), "sha256": _sha256_file(v)} for k, v in split_files.items()},
     }

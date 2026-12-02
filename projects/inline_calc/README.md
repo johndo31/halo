@@ -66,6 +66,28 @@ block. (Putting `<think>...</think>` inside `content` would render `<think></thi
 model to close its thinking at once, so the calculator would never fire.) Offline GRPO rows use the same
 assistant message shape. `test_chat_template.py` checks both against the downloaded template.
 
+### Varied training wording (`train_phrasing.py`)
+
+The first SFT run on the generator's fixed sentence templates learned the wording along with the maths: 45/45 on
+the in-distribution test with the calculator, but only 17/30 with and 6/30 without it on the `rephrased` OOD set,
+where the base model gets 22/30 (GSM8K was unaffected). So the user prompt of every train and val SFT row is now
+re-rendered per problem (deterministic in the problem id) by one of several training-only renderers: a
+colleague's request in conversational prose, a numbered data list with a task line, one prose paragraph, the
+givens as sentences in shuffled order, a terse engineering note, or the question placed mid-text, each with
+synonym variants of the subject and of the asked quantity (end play / axial float, web / ligament, offset,
+headroom, pitch circle, ...). Every number, unit, the exact quantity asked and the answer-tag instruction are
+kept; about 30% of rows keep the original geo_bench wording, so in-distribution behaviour is retained. All
+numeric subtypes are covered (long chains from `verifier_meta` inputs, short ones from the signature); assembly
+prompts keep their part definitions verbatim and vary only the framing. Only the prompt changes: the reasoning
+traces, calculator expressions and verifier metadata stay as they are, the benchmark split files keep the
+geo_bench prompts, and the test split is never re-worded (`geo_bench.py` is unchanged, so `bench_sha` and earlier
+eval results stay valid). GRPO rollouts on the train split use the same renderers (`eval_inline_calc.py
+--train-phrasing`). The four `ood_eval.py` layouts (question-first spec sheet, markdown table, reversed data
+list, one-line memo) are held out from training: `test_train_phrasing.py` asserts that no training rendering
+shares an 8-word span (numbers, unit words and the answer instruction aside) with any OOD rendering of the same
+problem, and that every rendering keeps all input values. The data and rollout steps in `run_modal.py`
+fingerprint `train_phrasing.py` (`phrasing_sha`), so a wording change reruns them.
+
 ### Benchmark
 
 `geo_bench.py` generates three tiers procedurally (no external data): `stackup` (dimension and tolerance
@@ -329,6 +351,7 @@ python3 test_continuous_batching.py        # scheduler with a stub model: evicti
 python3 test_continuous_batching_torch.py  # in the image: tiny qwen3_5, batched rows == decoding alone (skips w/o torch)
 python3 test_gpu_selfcheck.py              # gpucheck report logic: divergence rules, span parity, per-job budgets
 python3 test_ood_eval.py          # rephrased set (no shared templates, gold verified, test split only), GSM8K parsing
+python3 test_train_phrasing.py   # training wordings: values kept, disjoint from OOD layouts, deterministic, ~30% original
 python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order, gpucheck hold plan
 ```
 

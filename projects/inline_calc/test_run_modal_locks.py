@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
+import train_phrasing
+
 try:
     import run_modal
 except ImportError as e:  # pragma: no cover - modal not installed in this interpreter
@@ -209,7 +211,7 @@ class LockCancelTest(unittest.TestCase):
 
     def test_gpucheck_hold_starts_when_done_with_extra_lock_and_timeout(self) -> None:
         base = {"hf_user": "", "private": True, "smoke_per_tier": 2, "bench_sha": "x", "gen_sha": "y",
-                "sft_yaml_sha": "", "grpo_yaml_sha": "", "gpucheck_sha": "abc"}
+                "phrasing_sha": "t", "sft_yaml_sha": "", "grpo_yaml_sha": "", "gpucheck_sha": "abc"}
         plan = run_modal.build_plan("gpucheck", {**base, "hold_min": 5.0})
         step = plan[0]
         self.assertEqual(run_modal._plan_keys(plan), [step["key"], step["lock"]])
@@ -230,8 +232,8 @@ class LockCancelTest(unittest.TestCase):
             run_modal.build_plan("smoke", {**base, "hold_min": 1.0})
 
     def test_sft_trial_plan_is_separate_from_sft(self) -> None:
-        base = {"hf_user": "", "private": True, "bench_sha": "x", "gen_sha": "y", "sft_yaml_sha": "s",
-                "grpo_yaml_sha": "", "gpucheck_sha": ""}
+        base = {"hf_user": "", "private": True, "bench_sha": "x", "gen_sha": "y", "phrasing_sha": "t",
+                "sft_yaml_sha": "s", "grpo_yaml_sha": "", "gpucheck_sha": ""}
         (step,) = run_modal.build_plan("sft-trial", {**base, "trial_steps": 50})
         (sft,) = run_modal.build_plan("sft", base)
         self.assertEqual((step["fn"], step["key"], step["kind"]), ("train_sft_trial", "sft-trial", "sft-trial"))
@@ -251,8 +253,8 @@ class LockCancelTest(unittest.TestCase):
             run_modal.build_plan("sft-trial", {**base, "trial_steps": 1})
 
     def test_sft_trial_refuses_without_data(self) -> None:
-        base = {"hf_user": "", "private": True, "bench_sha": "x", "gen_sha": "y", "sft_yaml_sha": "s",
-                "grpo_yaml_sha": "", "gpucheck_sha": "", "trial_steps": 50}
+        base = {"hf_user": "", "private": True, "bench_sha": "x", "gen_sha": "y", "phrasing_sha": "t",
+                "sft_yaml_sha": "s", "grpo_yaml_sha": "", "gpucheck_sha": "", "trial_steps": 50}
         plan = run_modal.build_plan("sft-trial", base)
         fn = FakeFn(self.log)
         with mock.patch.object(run_modal, "_is_done", lambda key, cfg: False), \
@@ -308,8 +310,8 @@ class ProtocolMarkerTest(unittest.TestCase):
     as done for today's config: it is refused with a pointer to --force, never skipped."""
 
     BASE = {"hf_user": "", "private": True, "smoke_per_tier": 2, "calib_per_tier": 10, "trial_steps": 50,
-            "round_idx": 1, "model_tag": "grpo-r1", "bench_sha": "x", "gen_sha": "y", "sft_yaml_sha": "s",
-            "grpo_yaml_sha": "g", "gpucheck_sha": "c"}
+            "round_idx": 1, "model_tag": "grpo-r1", "bench_sha": "x", "gen_sha": "y", "phrasing_sha": "t",
+            "sft_yaml_sha": "s", "grpo_yaml_sha": "g", "gpucheck_sha": "c"}
 
     def setUp(self) -> None:
         self.markers = Path(tempfile.mkdtemp())
@@ -340,6 +342,12 @@ class ProtocolMarkerTest(unittest.TestCase):
                           run_modal.DEFAULT_CALC_REPEAT_LIMIT > 0))
         self.assertEqual(run_modal._calc_guard_args(roll),
                          ["--calc-repeat-limit", str(run_modal.DEFAULT_CALC_REPEAT_LIMIT)])
+        # The training phrasings decide the SFT rows and the rollout prompts: both configs carry their digest.
+        self.assertEqual(roll["phrasing_sha"], "t")
+        (sft,) = run_modal.build_plan("sft", self.BASE)
+        self.assertEqual(sft["cfg"]["data"]["phrasing_sha"], "t")
+        self.assertEqual(run_modal._code_shas(run_modal.LOCAL_PROJECT_DIR)["phrasing_sha"],
+                         train_phrasing.phrasing_sha())
         off = next(a for a in self._arms("smoke") if a["cfg"]["calc"] == "off")
         self.assertEqual(run_modal._calc_guard_args(off["cfg"]), [])
 

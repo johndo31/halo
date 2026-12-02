@@ -23,7 +23,8 @@ Evaluation (the `finetune.eval_command`):
 - The trained model is loaded as a merged full checkpoint (made with Halo's
   scripts/after_training/merge_peft_adapters.py); no adapters are applied here.
 
-Rollouts for offline GRPO: `--dump-offline-grpo out.jsonl --split train --num-generations 8`.
+Rollouts for offline GRPO: `--dump-offline-grpo out.jsonl --split train --num-generations 8`; add
+`--train-phrasing` to re-word the train prompts with the SFT data's training phrasings (train_phrasing.py).
 
 Out-of-distribution sets (ood_eval.py): `--test-set rephrased` (geo_bench test problems in new wording) or
 `--test-set gsm8k` (a fixed GSM8K test subset from the Hub), sized by `--ood-limit`; the default `geo` is the
@@ -60,6 +61,7 @@ from graft_common import (
     build_eval_records,
 )
 from ood_eval import DEFAULT_OOD_LIMIT, TEST_SETS, build_ood_records, ood_run_config
+from train_phrasing import phrasing_sha
 
 THINK_CLOSE = "</think>"
 
@@ -574,6 +576,8 @@ def run_config(args: argparse.Namespace, records: Sequence[Dict[str, Any]]) -> D
         "top_k": args.top_k,
         **({"num_generations": args.num_generations, "seed": args.seeds[0]} if args.dump_offline_grpo else {}),
         **ood_run_config(args.test_set, args.ood_limit),
+        # Only when on, so the fingerprints of runs on the benchmark wording stay as they were.
+        **({"train_phrasing_sha": phrasing_sha()} if args.train_phrasing else {}),
     }
 
 
@@ -653,6 +657,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Write Halo offline GRPO rows (first seed only) instead of evaluating; resumable like --out-preds.",
     )
     ap.add_argument("--num-generations", type=int, default=8)
+    ap.add_argument(
+        "--train-phrasing",
+        action="store_true",
+        help="Re-word train/val prompts with the SFT data's training phrasings (train_phrasing.py), e.g. for GRPO "
+        "rollouts; not allowed on the test split, whose wording stays the benchmark's.",
+    )
     args = ap.parse_args(argv)
     if args.temperature <= 0:
         ap.error("--temperature must be > 0: the seeds must sample different completions.")
@@ -667,11 +677,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                  "--split, --limit or --dump-offline-grpo.")
     if args.ood_limit is not None and args.ood_limit < 1:
         ap.error("--ood-limit must be >= 1.")
+    if args.train_phrasing and (args.split == "test" or args.test_set != "geo"):
+        ap.error("--train-phrasing applies to --split train|val of the geo test set only.")
 
     t_start = time.perf_counter()
     test_set_info: Dict[str, Any] = {}
     if args.test_set == "geo":
-        records = build_eval_records(split=args.split, per_tier=args.per_tier, limit=args.limit)
+        records = build_eval_records(split=args.split, per_tier=args.per_tier, limit=args.limit,
+                                     train_phrasing=args.train_phrasing)
     else:
         records, test_set_info = build_ood_records(args.test_set, args.ood_limit)
     config = run_config(args, records)
