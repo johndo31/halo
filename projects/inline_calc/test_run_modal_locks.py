@@ -366,6 +366,27 @@ class ProtocolMarkerTest(unittest.TestCase):
             with self.assertRaises(run_modal.ConfigMismatchError):
                 run_modal._is_done(arm["key"], cfg)
 
+    def test_ood_plan_is_fingerprinted_and_leaves_geo_configs_alone(self) -> None:
+        p = {**self.BASE, "ood_sha": "o", "ood_per_tier": 15, "ood_gsm8k_n": 100}
+        plan = run_modal.build_plan("ood", p)
+        keys = [a["key"] for s in plan for a in s["arms"]]
+        self.assertEqual(keys, ["eval-ood_rephrased_n15_grpo-r1_off", "eval-ood_rephrased_n15_grpo-r1_on",
+                                "eval-ood_gsm8k_n100_grpo-r1_off", "eval-ood_gsm8k_n100_grpo-r1_on"])
+        for s in plan:
+            for a in s["arms"]:
+                self.assertEqual(a["cfg"]["ood_sha"], "o")
+                self.assertEqual(a["cfg"]["eval_protocol"], run_modal.EVAL_PROTOCOL)
+                self.assertEqual((a["cfg"]["seeds"], a["cfg"]["max_new_tokens"]), ([0], 30000))
+        self.assertEqual([a["cfg"]["test_set"] for s in plan for a in s["arms"]],
+                         ["rephrased", "rephrased", "gsm8k", "gsm8k"])
+        with_base = run_modal.build_plan("ood", {**p, "ood_base": True})
+        self.assertEqual(len(with_base), 4)
+        self.assertEqual(with_base[0]["arms"][0]["key"], "eval-ood_rephrased_n15_base_off")
+        # Default eval is unchanged (no test-set fields); --eval-ood appends the same OOD steps for base and model.
+        plain = run_modal.build_plan("eval", self.BASE)
+        self.assertTrue(all("test_set" not in a["cfg"] for s in plain for a in s["arms"]))
+        self.assertEqual(run_modal.build_plan("eval", {**p, "eval_ood": True}), plain + with_base)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,7 @@ Run from the repository root (README.md: resuming, monitoring), with the Python 
     python projects/inline_calc/run_modal.py launch --stage sft
     python projects/inline_calc/run_modal.py launch --stage grpo --round-idx 1
     python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1
+    python projects/inline_calc/run_modal.py launch --stage ood --model-tag grpo-r1 --ood-base  # rephrased, GSM8K
     python projects/inline_calc/run_modal.py launch --stage publish --model-tag grpo-r1 --hf-user Johndo3
     python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3
     python projects/inline_calc/run_modal.py status fc-XXXX     # running / finished / failed, plus held step locks
@@ -353,7 +354,9 @@ def _eval_arm(arm: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> Optiona
                "--max-new-tokens", str(cfg["max_new_tokens"]),
                "--batch-size", str(_batch_size(opts)),
                "--out-json", f"{stem}.json", "--out-preds", f"{stem}.jsonl"]
-        if cfg["limit"]:
+        if cfg.get("test_set"):  # OOD set: `limit` is its size (per tier for rephrased, total for gsm8k)
+            cmd += ["--test-set", cfg["test_set"], "--ood-limit", str(cfg["limit"])]
+        elif cfg["limit"]:
             cmd += ["--limit", str(cfg["limit"])]
             if cfg["limit"] > 50:
                 cmd += ["--per-tier", str(cfg["limit"])]
@@ -586,11 +589,13 @@ def _calc_guard_args(cfg: Dict[str, Any]) -> List[str]:
 
 
 def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, max_new_tokens: int, bench_sha: str,
-               prefix: str = "", kind: str = "eval") -> Dict[str, Any]:
+               prefix: str = "", kind: str = "eval", test_set: str = "geo", ood_sha: str = "") -> Dict[str, Any]:
+    # A geo step's config has no test-set fields, so its fingerprint (and existing DONE markers) stay as they were.
+    ood = {"test_set": test_set, "ood_sha": ood_sha} if test_set != "geo" else {}
     arms = []
     for calc in calcs:
         cfg = {"model_tag": model_tag, "calc": calc, "seeds": seeds, "limit": limit, "max_new_tokens": max_new_tokens,
-               "bench_sha": bench_sha, **_protocol_cfg(calc)}
+               "bench_sha": bench_sha, **_protocol_cfg(calc), **ood}
         stem = f"{prefix}{model_tag}_{calc}"
         arms.append({"key": f"{kind}-{stem}", "cfg": cfg, "stem": stem})
     return {"fn": "eval_arms", "kind": kind, "arms": arms}
@@ -628,6 +633,19 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         return steps
 
     full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 30000, "bench_sha": p["bench_sha"]}  # near the full context: no cap decides the score
+
+    def ood(tags: List[str]) -> List[Dict[str, Any]]:
+        """Both calculator arms on the rephrased and GSM8K sets (ood_eval.py), one seed, full budget, per model."""
+        n_reph, n_gsm = int(p.get("ood_per_tier") or 0), int(p.get("ood_gsm8k_n") or 0)
+        if n_reph < 1 or n_gsm < 1:
+            raise SystemExit("--ood-per-tier and --ood-gsm8k-n must be >= 1")
+        steps = []
+        for tag in dict.fromkeys(tags):
+            steps.append(_eval_step(tag, ["off", "on"], [0], n_reph, 30000, p["bench_sha"],
+                                    prefix=f"ood_rephrased_n{n_reph}_", test_set="rephrased", ood_sha=p["ood_sha"]))
+            steps.append(_eval_step(tag, ["off", "on"], [0], n_gsm, 30000, p["bench_sha"],
+                                    prefix=f"ood_gsm8k_n{n_gsm}_", test_set="gsm8k", ood_sha=p["ood_sha"]))
+        return steps
     if stage == "calib":
         # Difficulty calibration on the base model before any training; budget near the full context so the
         # cap does not decide the score (finish rate and lengths are reported per problem).
@@ -677,10 +695,14 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
             raise SystemExit("--quick-per-tier must be >= 1")
         return [_eval_step(p["model_tag"], ["off", "on"], [0], n, 30000, p["bench_sha"], prefix=f"quick_n{n}_",
                            kind="eval")]
+    if stage == "ood":
+        return ood(["base", p["model_tag"]] if p.get("ood_base") else [p["model_tag"]])
     if stage == "eval":
         steps = [_eval_step("base", ["off", "on"], **full)]
         if p["model_tag"] != "base":
             steps.append(_eval_step(p["model_tag"], ["off", "on"], **full))
+        if p.get("eval_ood"):  # the OOD sets after the main eval, for base and the model
+            steps += ood(["base", p["model_tag"]])
         return steps
     if stage == "publish":
         if not hf_user:
@@ -970,6 +992,7 @@ def _code_shas(project_dir: Path) -> Dict[str, str]:
         "grpo_yaml_sha": sha("grpo_mimo_9b.yaml"),
         "bench_sha": sha("geo_bench.py"),
         "gen_sha": sha("generate_dataset.py"),
+        "ood_sha": sha("ood_eval.py"),
         # Everything the GPU self-check exercises: a change to any of it makes `--stage gpucheck` run again.
         "gpucheck_sha": hashlib.sha256("".join(sha(n) for n in GPUCHECK_FILES).encode()).hexdigest()[:16],
     }
@@ -991,6 +1014,10 @@ def _make_args(
     hold_min: float = 0.0,  # gpucheck only: keep the GPU call alive N minutes after the checks (cancel test)
     trial_steps: int = 50,  # sft-trial only: optimizer steps of the trial SFT run
     quick_per_tier: int = 15,  # quickeval only: problems per tier (one seed, both calculator arms)
+    ood_base: bool = False,  # ood only: also run the base model
+    ood_per_tier: int = 15,  # ood (and eval with --eval-ood): rephrased problems per tier
+    ood_gsm8k_n: int = 100,  # ood (and eval with --eval-ood): GSM8K problems
+    eval_ood: bool = False,  # eval only: append the ood steps for base and --model-tag
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -1004,6 +1031,10 @@ def _make_args(
         "hold_min": hold_min,
         "trial_steps": trial_steps,
         "quick_per_tier": quick_per_tier,
+        "ood_base": ood_base,
+        "ood_per_tier": ood_per_tier,
+        "ood_gsm8k_n": ood_gsm8k_n,
+        "eval_ood": eval_ood,
     }
     opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
             "hold_min": hold_min}
@@ -1030,12 +1061,16 @@ def main(
     hold_min: float = 0.0,
     trial_steps: int = 50,
     quick_per_tier: int = 15,
+    ood_base: bool = False,
+    ood_per_tier: int = 15,
+    ood_gsm8k_n: int = 100,
+    eval_ood: bool = False,
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
                               stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps,
-                              quick_per_tier)
+                              quick_per_tier, ood_base, ood_per_tier, ood_gsm8k_n, eval_ood)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)

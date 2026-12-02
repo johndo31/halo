@@ -18,7 +18,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from calc_reward import count_completion_rechecks
 from continuous_batching import Job, StreamFn, order_by_expected_length, sample_seed
-from geo_bench import TIERS, extract_graded_answer, verify_prediction
+from geo_bench import TIERS, extract_graded_answer
+from ood_eval import verify_any_prediction
 from run_state import append_jsonl, prepare_resumable, read_jsonl_repair, truncate_jsonl_lines, write_json_atomic
 
 # Bump when generation or scoring semantics change, so old result files are not resumed into new ones.
@@ -44,7 +45,7 @@ def _mean(xs: Sequence[float]) -> float:
 
 
 def score_row(rec: Mapping[str, Any], g: Mapping[str, Any]) -> Dict[str, Any]:
-    vres = verify_prediction(g["text"], rec["verifier_meta"])
+    vres = verify_any_prediction(g["text"], rec["verifier_meta"])
     keep = ("finished", "gen_tokens", "injected_tokens", "sampled_tokens", "think_tokens", "calc_fires")
     return {
         "id": rec["id"],
@@ -128,7 +129,8 @@ def build_result(
             continue
         s = summarize(srows)
         s["seed"] = seed
-        s["by_tier"] = {t: summarize([r for r in srows if r["tier"] == t]) for t in TIERS
+        tiers = [*TIERS, *sorted({r["tier"] for r in srows} - set(TIERS))]  # OOD sets add their own tier
+        s["by_tier"] = {t: summarize([r for r in srows if r["tier"] == t]) for t in tiers
                         if any(r["tier"] == t for r in srows)}
         per_seed.append(s)
     across = aggregate_seeds(per_seed)

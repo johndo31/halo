@@ -25,6 +25,10 @@ Evaluation (the `finetune.eval_command`):
 
 Rollouts for offline GRPO: `--dump-offline-grpo out.jsonl --split train --num-generations 8`.
 
+Out-of-distribution sets (ood_eval.py): `--test-set rephrased` (geo_bench test problems in new wording) or
+`--test-set gsm8k` (a fixed GSM8K test subset from the Hub), sized by `--ood-limit`; the default `geo` is the
+benchmark as above.
+
 Dependencies: the public Halo image (torch, transformers). The torch-free parts live in
 graft_common.py, gate_calibration.py, geo_bench.py, calc_reward.py, calc_coprocessor.py.
 """
@@ -55,6 +59,7 @@ from graft_common import (
     build_completion_loss_mask,
     build_eval_records,
 )
+from ood_eval import DEFAULT_OOD_LIMIT, TEST_SETS, build_ood_records, ood_run_config
 
 THINK_CLOSE = "</think>"
 
@@ -568,6 +573,7 @@ def run_config(args: argparse.Namespace, records: Sequence[Dict[str, Any]]) -> D
         "top_p": args.top_p,
         "top_k": args.top_k,
         **({"num_generations": args.num_generations, "seed": args.seeds[0]} if args.dump_offline_grpo else {}),
+        **ood_run_config(args.test_set, args.ood_limit),
     }
 
 
@@ -601,6 +607,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--split", choices=("train", "val", "test"), default="test")
     ap.add_argument("--per-tier", type=int, default=DEFAULT_PER_TIER, help="Problems per tier (3 tiers).")
     ap.add_argument("--limit", type=int, default=None, help="Smoke test: keep the first N problems of each tier.")
+    ap.add_argument(
+        "--test-set",
+        choices=TEST_SETS,
+        default="geo",
+        help="geo: the geo_bench split (default); rephrased: geo_bench test problems in wording never used in "
+        "training; gsm8k: a fixed subset of the GSM8K test split (Hugging Face Hub, needs network).",
+    )
+    ap.add_argument(
+        "--ood-limit",
+        type=int,
+        default=None,
+        help=f"Size of an OOD test set: problems per tier for rephrased, problems for gsm8k (defaults "
+        f"{DEFAULT_OOD_LIMIT}).",
+    )
     ap.add_argument("--max-new-tokens", type=int, default=30000)
     ap.add_argument(
         "--batch-size",
@@ -640,9 +660,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.seeds = [args.seed]
     if args.calc_repeat_limit < 0:
         ap.error("--calc-repeat-limit must be >= 0 (0 disables the guard).")
+    if args.test_set == "geo" and args.ood_limit is not None:
+        ap.error("--ood-limit applies to --test-set rephrased|gsm8k only.")
+    if args.test_set != "geo" and (args.split != "test" or args.limit is not None or args.dump_offline_grpo):
+        ap.error("--test-set rephrased|gsm8k is evaluation on test problems only: size it with --ood-limit, not "
+                 "--split, --limit or --dump-offline-grpo.")
+    if args.ood_limit is not None and args.ood_limit < 1:
+        ap.error("--ood-limit must be >= 1.")
 
     t_start = time.perf_counter()
-    records = build_eval_records(split=args.split, per_tier=args.per_tier, limit=args.limit)
+    test_set_info: Dict[str, Any] = {}
+    if args.test_set == "geo":
+        records = build_eval_records(split=args.split, per_tier=args.per_tier, limit=args.limit)
+    else:
+        records, test_set_info = build_ood_records(args.test_set, args.ood_limit)
     config = run_config(args, records)
     print(json.dumps({"config": config}), flush=True)
     model, tokenizer, device = load_model_and_tokenizer(args.model, args.tokenizer)
@@ -698,7 +729,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out_preds=args.out_preds,
         out_json=args.out_json,
         restart=args.restart,
-        extra_result={"gate_probe": gate_metrics or None},
+        extra_result={"gate_probe": gate_metrics or None, **({"test_set": test_set_info} if test_set_info else {})},
     )
     result["elapsed_sec_this_run"] = round(time.perf_counter() - t_start, 1)
     print(json.dumps({k: v for k, v in result.items() if k != "per_seed"}, indent=2), flush=True)

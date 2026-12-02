@@ -165,6 +165,44 @@ long (up to the 30k budget): roughly 30 to 60 minutes per seed, about 1.5 to 3 h
 arm for three seeds. A trained model that thinks in a few hundred tokens should take minutes per arm. Smoke
 results and markers carry the GPU type in their names (`smoke_n2_rtxpro6000_base_on`).
 
+## Out-of-distribution sets (`ood_eval.py`)
+
+Training and test problems come from the same generator, so a gain on the test split can partly be template
+learning. Two extra test sets check that, with the same verifier rules (only the single `<answer>` after the last
+`</think>` is graded) and the same metrics:
+
+- **`rephrased`**: the first long-chain `stackup` and `trig3d` test-split problems (default 15 per tier; the
+  short single-formula subtypes and the assembly tier are not rephrased), with their numbers, gold answers and
+  verifier metadata unchanged, re-rendered in wording and layouts the training generator never produces: a
+  question-first spec sheet, a markdown table with units stated once, a requirement-first data list in reverse
+  order, and a one-line design memo, chosen per problem from its id. Only the answer-tag instruction is kept
+  verbatim. The tests check that no 8-word span (numbers and unit words aside) is shared with the problem's
+  original prompt, that every number of the original survives, that the source problems are test-split only and
+  disjoint from the training problems, and that every gold passes the verifier.
+- **`gsm8k`**: a fixed subset (default 100) of the GSM8K test split (`openai/gsm8k`, config `main`, MIT licence),
+  loaded from the Hugging Face Hub at eval time (cached under `HF_HOME`; no token needed): the first N rows after
+  a fixed-seed shuffle. Prompt: the question plus the benchmark's answer-tag instruction. Gold: the integer after
+  `####`. Graded by exact numeric match (tolerance 1e-6; `72`, `72.0`, `$72`, `3,600` and `\boxed{72}` pass,
+  `72 clips` does not). The source and licence are recorded in the eval JSON under `test_set`.
+
+What they test: `rephrased` asks whether the calculator habit (and the accuracy, tokens per correct answer and
+suppressed repeats) carries over to the same tasks in unfamiliar wording; `gsm8k` asks whether the calculator
+transfers to plain word-problem arithmetic, and that fine-tuning did not cost general math accuracy.
+
+```bash
+python projects/inline_calc/eval_inline_calc.py --model <merged> --calc on --test-set rephrased --ood-limit 15 --seed 0
+python projects/inline_calc/eval_inline_calc.py --model <merged> --calc on --test-set gsm8k --ood-limit 100 --seed 0
+python projects/inline_calc/run_modal.py launch --stage ood --model-tag grpo-r1 --ood-base     # both arms, base too
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1 --eval-ood   # final eval + OOD sets
+```
+
+`--stage ood` runs both calculator arms on both sets for `--model-tag` (and the base model with `--ood-base`),
+seed 0, 30k budget, into `evals/ood_rephrased_n<N>_<tag>_<calc>.json` and `evals/ood_gsm8k_n<N>_<tag>_<calc>.json`
+(`--ood-per-tier`, `--ood-gsm8k-n`). `--stage eval --eval-ood` appends the same steps (same keys, so finished
+ones are skipped) for the base model and `--model-tag` after the main eval. Their run configs and step markers
+carry the test set name, the `ood_eval.py` digest and the eval protocol, so results of a changed renderer or loader
+are refused instead of mixed; geo runs keep their configs unchanged.
+
 ## Running on Modal
 
 The chain runs in a small remote orchestrator. For unattended runs, deploy the app once and spawn the
@@ -183,7 +221,7 @@ python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3   
 
 `launch` takes the same flags as before (`--stage`, `--hf-user`, `--round-idx`, `--model-tag`, `--smoke-per-tier`,
 `--calib-per-tier`, `--force`, `--public`, `--stall-min`, `--commit-min`, `--timeout-min`, `--batch-size`,
-`--hold-min`, `--trial-steps`) and runs
+`--hold-min`, `--trial-steps`, `--quick-per-tier`, `--ood-base`, `--ood-per-tier`, `--ood-gsm8k-n`, `--eval-ood`) and runs
 **the code of the last `modal deploy`**, so redeploy after editing anything in this folder.
 
 **GPU self-check (`--stage gpucheck`).** Run it before trusting calibration or evaluation, and again after
@@ -290,6 +328,7 @@ python3 test_resume.py           # durable JSONL, fingerprints, stage markers, s
 python3 test_continuous_batching.py        # scheduler with a stub model: eviction, immediate saves, refills, order
 python3 test_continuous_batching_torch.py  # in the image: tiny qwen3_5, batched rows == decoding alone (skips w/o torch)
 python3 test_gpu_selfcheck.py              # gpucheck report logic: divergence rules, span parity, per-job budgets
+python3 test_ood_eval.py          # rephrased set (no shared templates, gold verified, test split only), GSM8K parsing
 python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order, gpucheck hold plan
 ```
 
