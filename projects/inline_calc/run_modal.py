@@ -63,8 +63,17 @@ EVALS = f"{ROOT}/evals"
 CONFIGS = f"{ROOT}/configs"
 MARKERS = f"{ROOT}/markers"
 HF_SECRET_NAME = "huggingface-secret"  # Modal secret holding HF_TOKEN; never hardcode a token here
-GPU = os.environ.get("INLINE_CALC_GPU", "B200")  # one GPU type for every GPU stage; override for a speed comparison
-GPU_TAG = "" if GPU == "B200" else re.sub(r"[^a-z0-9]+", "", GPU.lower()) + "_"  # keeps non-default runs in separate files
+# One GPU type for every GPU stage; override for a speed comparison. RTX PRO 6000 is the default: on the same 15 smoke
+# problems it generated ~180 tok/s vs ~133 tok/s on a B200, at $3.39/h vs $7.49/h.
+DEFAULT_GPU = "RTX-PRO-6000"
+GPU = os.environ.get("INLINE_CALC_GPU", DEFAULT_GPU)
+GPU_TAG = re.sub(r"[^a-z0-9]+", "", GPU.lower()) + "_"  # smoke files and markers per GPU type, so they never collide
+# Generation batch size per GPU (eval_inline_calc.py --batch-size), overridable with --batch-size. Estimate for
+# MiMo-9B (qwen3_5: 8 full-attention layers, 4 KV heads x 256 dims; 24 linear-attention layers): bf16 KV cache
+# 32 KiB/token -> ~0.55 GB per sequence at 16k tokens, plus ~0.05 GB fp32 recurrent state; weights ~19 GB.
+# generate() keeps logits for the last position only, so prefill adds no [B, prompt_len, vocab] tensor.
+BATCH_SIZE: Dict[str, int] = {"B200": 75, "H200": 48, "RTX-PRO-6000": 32, "H100": 24, "A100-80GB": 24}
+DEFAULT_BATCH_SIZE = 16  # any other GPU type
 
 # Per-step wall-clock bounds in minutes; a step that hits one resumes on the next run. Estimates, not measured.
 TIMEOUT_MIN: Dict[str, int] = {
@@ -271,6 +280,10 @@ def upload_file(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]
     _finish(key, cfg, fp, local_sha=_file_sha(cfg["local"]))
 
 
+def _batch_size(opts: Dict[str, Any]) -> int:
+    return int(opts.get("batch_size") or 0) or BATCH_SIZE.get(GPU, DEFAULT_BATCH_SIZE)
+
+
 @app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["eval"] * 60)
 def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> None:
     """Score one model under one or more calculator arms in one container (one model load per arm, one image start).
@@ -287,6 +300,7 @@ def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> 
         cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", _model_dir(cfg["model_tag"]),
                "--calc", cfg["calc"], "--seeds", *[str(s) for s in cfg["seeds"]],
                "--max-new-tokens", str(cfg["max_new_tokens"]),
+               "--batch-size", str(_batch_size(opts)),
                "--out-json", f"{stem}.json", "--out-preds", f"{stem}.jsonl"]
         if cfg["limit"]:
             cmd += ["--limit", str(cfg["limit"])]
@@ -326,7 +340,7 @@ def grpo_rollouts(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, An
     cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", init, "--calc", "on", "--split", "train",
            "--per-tier", str(cfg["per_tier"]), "--num-generations", str(cfg["num_generations"]),
            "--max-new-tokens", str(cfg["max_new_tokens"]), "--seeds", str(cfg["seed"]),
-           "--dump-offline-grpo", rollouts]
+           "--batch-size", str(_batch_size(opts)), "--dump-offline-grpo", rollouts]
     if force:
         cmd.append("--restart")
     _run(cmd, opts, progress_paths=(str(Path(rollouts).with_suffix(".progress.jsonl")),))
@@ -378,11 +392,12 @@ def publish(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) ->
 # -------------------------------------------------------------------------------------------------
 
 
-def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, max_new_tokens: int,
+def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, max_new_tokens: int, bench_sha: str,
                prefix: str = "", kind: str = "eval") -> Dict[str, Any]:
     arms = []
     for calc in calcs:
-        cfg = {"model_tag": model_tag, "calc": calc, "seeds": seeds, "limit": limit, "max_new_tokens": max_new_tokens}
+        cfg = {"model_tag": model_tag, "calc": calc, "seeds": seeds, "limit": limit, "max_new_tokens": max_new_tokens,
+               "bench_sha": bench_sha}
         stem = f"{prefix}{model_tag}_{calc}"
         arms.append({"key": f"{kind}-{stem}", "cfg": cfg, "stem": stem})
     return {"fn": "eval_arms", "kind": kind, "arms": arms}
@@ -391,7 +406,9 @@ def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, m
 def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The ordered steps of a stage, each {"fn", "kind", "key", "cfg"} (eval steps carry "arms" instead)."""
     hf_user, private = p["hf_user"], p["private"]
-    data_cfg = {"n_train": 1200, "n_val": 150, "n_test": 150}
+    # The generator digests make a finished data or eval step stale (refused, rerun with --force) when the
+    # benchmark changes, instead of being skipped as done with problems from an older benchmark.
+    data_cfg = {"n_train": 1200, "n_val": 150, "n_test": 150, "bench_sha": p["bench_sha"], "gen_sha": p["gen_sha"]}
     data = [{"fn": "prep_data", "kind": "data", "key": "data", "cfg": data_cfg}]
     if hf_user:
         data.append({"fn": "upload_file", "kind": "upload", "key": f"upload-sft-data-{hf_user}",
@@ -402,7 +419,7 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     def grpo(r: int) -> List[Dict[str, Any]]:
         init_tag = "sft" if r == 1 else f"grpo-r{r - 1}"
         roll = {"round_idx": r, "init_tag": init_tag, "per_tier": 150, "num_generations": 8, "max_new_tokens": 8192,
-                "seed": 100 + r, "rollouts": f"{DATA}/offline_grpo_r{r}.jsonl"}
+                "seed": 100 + r, "rollouts": f"{DATA}/offline_grpo_r{r}.jsonl", "bench_sha": p["bench_sha"]}
         steps = [{"fn": "grpo_rollouts", "kind": "rollouts", "key": f"rollouts-r{r}", "cfg": roll}]
         if hf_user:
             steps.append({"fn": "upload_file", "kind": "upload", "key": f"upload-grpo-r{r}-{hf_user}",
@@ -413,12 +430,13 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
                               "rollout_cfg": roll, "yaml_sha": p["grpo_yaml_sha"]}})
         return steps
 
-    full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 16384}
+    full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 16384, "bench_sha": p["bench_sha"]}
     if stage == "smoke":
         n = int(p["smoke_per_tier"])
         if n < 1:
             raise SystemExit("--smoke-per-tier must be >= 1")
-        return [_eval_step("base", ["off", "on"], [0], n, 4096, prefix=f"smoke_n{n}_{GPU_TAG}", kind="smoke")]
+        return [_eval_step("base", ["off", "on"], [0], n, 4096, p["bench_sha"], prefix=f"smoke_n{n}_{GPU_TAG}",
+                           kind="smoke")]
     if stage == "data":
         return data
     if stage == "sft":
@@ -498,6 +516,7 @@ def main(
     stall_min: float = 15.0,
     commit_min: float = 5.0,
     timeout_min: int = 0,
+    batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
 ) -> None:
     params = {
         "hf_user": hf_user,
@@ -507,8 +526,10 @@ def main(
         "smoke_per_tier": smoke_per_tier,
         "sft_yaml_sha": _local_sha("sft_mimo_9b.yaml"),
         "grpo_yaml_sha": _local_sha("grpo_mimo_9b.yaml"),
+        "bench_sha": _local_sha("geo_bench.py"),
+        "gen_sha": _local_sha("generate_dataset.py"),
     }
-    opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min}
+    opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size}
     plan = build_plan(stage, params)  # rejects a bad stage before anything starts
     print(f"[plan] {stage}: {[s.get('key') or [a['key'] for a in s['arms']] for s in plan]}", flush=True)
     orchestrate.remote(stage, params, force, opts)

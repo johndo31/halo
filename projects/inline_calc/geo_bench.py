@@ -4,8 +4,10 @@ Zero private data, zero external dependencies (Python 3.12 stdlib only).
 Compatible with Halo SFT / Online GRPO (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`).
 
 Tiers:
-  - Tier 1 (`stackup`): Multi-step decimal dimension & tolerance stack-up (±0.01 mm).
-  - Tier 2 (`trig3d`): 3D trigonometry & kinematic geometry (±0.02 mm / ±0.05°).
+  - Tier 1 (`stackup`): Multi-step decimal dimension & tolerance stack-up (±0.01 mm), mostly long chains of 6 to
+    12 toleranced dimensions (axial stacks, chain dimensions, hole groups).
+  - Tier 2 (`trig3d`): 2D/3D trigonometry & kinematic geometry (±0.02 mm / ±0.05°), mostly multi-step chains where
+    intermediate trig/sqrt results feed later steps (rotated extents, bolt circles, linkages, rotated points).
   - Tier 3 (`assembly`): Parametric clash-free 3D AABB assembly placement evaluated
     across 3 distinct slider configurations via safe AST evaluation (0 interferences,
     0 floating parts, required clearances ±0.01 mm, outer envelope containment).
@@ -135,15 +137,265 @@ def _fmt_num(x: float, decimals: int = 4) -> str:
 # =============================================================================
 
 
-def _gen_stackup_candidate(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
-    subtype = rng.choice(
-        [
-            "enclosure_wall_clearance",
-            "z_height_stackup",
-            "bolt_hole_pattern",
-            "tolerance_worst_case",
-        ]
+def _f2(x: float) -> str:
+    """A 2-decimal prompt value (all generated inputs are already rounded to 2 decimals)."""
+    return f"{x:.2f}"
+
+
+def _chain_sig(subtype: str, variant: str, inputs: Mapping[str, Any]) -> str:
+    """Signature of a long-chain problem: every input that defines it, canonical JSON."""
+    return f"{subtype}|{variant}|{json.dumps(inputs, sort_keys=True, separators=(',', ':'))}"
+
+
+def _numeric_meta(tier: str, gold: float, tol: float, unit: str, variant: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Verifier meta of a long-chain problem. `inputs` carries the parameters the SFT trace builder chains."""
+    return {"tier": tier, "gold": gold, "tol": tol, "unit": unit, "variant": variant, "inputs": inputs}
+
+
+_ANSWER_INSTRUCTION = "Give your final numeric answer inside <answer>...</answer>."
+
+# Subtype mix. Short single-formula subtypes stay in the mix but with less weight; the long multi-step chains
+# (6 to 12 dimensions, or 3 to 6 dependent trig/sqrt steps) carry most of it, since real CAD errors come from
+# long chains of intermediate results rather than from any single operation.
+STACKUP_SUBTYPE_WEIGHTS: Tuple[Tuple[str, int], ...] = (
+    ("enclosure_wall_clearance", 1),
+    ("z_height_stackup", 1),
+    ("bolt_hole_pattern", 1),
+    ("tolerance_worst_case", 1),
+    ("axial_stack", 3),
+    ("chain_dimension", 3),
+    ("hole_groups", 3),
+)
+TRIG3D_SUBTYPE_WEIGHTS: Tuple[Tuple[str, int], ...] = (
+    ("rotated_box_extent", 2),
+    ("space_diagonal_3d", 2),
+    ("angled_bracket", 2),
+    ("kinematic_2link_arm", 2),
+    ("rotated_part_clearance", 5),
+    ("bolt_circle_chain", 5),
+    ("planar_linkage", 5),
+    ("rotated_3d_distance", 5),
+)
+
+
+def _weighted_subtype(rng: random.Random, weights: Sequence[Tuple[str, int]]) -> str:
+    names = [n for n, _ in weights]
+    return rng.choices(names, weights=[w for _, w in weights], k=1)[0]
+
+
+# --- Tier 1 long chains -------------------------------------------------------------------------------------
+
+# (part name, nominal: tuple of catalogue values or (lo, hi) range, tolerance choices, max quantity)
+_AXIAL_PARTS: Tuple[Tuple[str, Tuple[float, ...], bool, Tuple[float, ...], int], ...] = (
+    ("ball bearing", (7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0), True, (0.05, 0.06, 0.08, 0.10, 0.12), 1),
+    ("spacer sleeve", (3.0, 30.0), False, (0.02, 0.03, 0.05), 1),
+    ("shim", (0.10, 0.20, 0.25, 0.30, 0.50, 1.00), True, (0.01, 0.02), 3),
+    ("gear hub", (12.0, 40.0), False, (0.03, 0.04, 0.05), 1),
+    ("retaining ring", (1.0, 1.1, 1.2, 1.3, 1.5, 1.75, 2.0), True, (0.05, 0.06), 1),
+    ("thrust washer", (1.5, 4.0), False, (0.02, 0.03, 0.05), 2),
+    ("wave spring (compressed)", (1.2, 3.5), False, (0.10, 0.15), 1),
+    ("pulley hub", (15.0, 35.0), False, (0.05, 0.08), 1),
+    ("seal carrier", (4.0, 12.0), False, (0.03, 0.05), 1),
+    ("encoder hub", (3.0, 8.0), False, (0.02, 0.03), 1),
+    ("bushing", (6.0, 20.0), False, (0.02, 0.04), 1),
+    ("lock nut", (4.0, 5.0, 6.0, 7.0, 8.0), True, (0.10,), 1),
+)
+# Indices into _AXIAL_PARTS to sample lines from without replacement: bearings, spacers, shims and thrust washers
+# may appear in two places along the shaft, everything else at most once.
+_AXIAL_POOL: Tuple[int, ...] = tuple(range(len(_AXIAL_PARTS))) + (0, 1, 2, 5)
+_AXIAL_CONTEXTS: Tuple[str, ...] = (
+    "gearbox output shaft",
+    "motor rotor shaft",
+    "pump drive shaft",
+    "linear actuator lead screw",
+    "conveyor idler shaft",
+)
+
+
+def _gen_axial_stack(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    """6 to 12 part lines (some repeated) between a shoulder and a cover face: nominal, worst-case or RSS end play."""
+    subtype = "axial_stack"
+    n_lines = rng.randint(6, 12)
+    parts: List[Dict[str, Any]] = []
+    for idx in rng.sample(_AXIAL_POOL, n_lines):
+        name, nom_spec, is_catalogue, tols, max_q = _AXIAL_PARTS[idx]
+        nom = rng.choice(nom_spec) if is_catalogue else _r2(rng.uniform(nom_spec[0], nom_spec[1]))
+        parts.append({"name": name, "nom": _r2(nom), "tol": rng.choice(tols), "qty": rng.randint(1, max_q)})
+    t_h = rng.choice([0.03, 0.05, 0.08, 0.10])
+    nom_sum = sum(p["qty"] * p["nom"] for p in parts)
+    tol_sum = t_h + sum(p["qty"] * p["tol"] for p in parts)
+    h = _r2(nom_sum + tol_sum + rng.uniform(0.05, 1.2))  # worst-case minimum end play stays positive
+    context = rng.choice(_AXIAL_CONTEXTS)
+    variant = rng.choice(["nominal", "min_worst", "max_worst", "min_rss"])
+
+    gap = h - nom_sum
+    part_tol = sum(p["qty"] * p["tol"] for p in parts)
+    if variant == "nominal":
+        gold = gap
+        question = "What is the nominal axial end play (in mm)?"
+    elif variant == "min_worst":
+        gold = (h - t_h) - (nom_sum + part_tol)
+        question = (
+            "Using a worst-case tolerance stack-up (every dimension at its least favourable limit), what is the "
+            "minimum possible axial end play (in mm)?"
+        )
+    elif variant == "max_worst":
+        gold = (h + t_h) - (nom_sum - part_tol)
+        question = (
+            "Using a worst-case tolerance stack-up (every dimension at its least favourable limit), what is the "
+            "maximum possible axial end play (in mm)?"
+        )
+    else:
+        rss = math.sqrt(t_h**2 + sum(p["qty"] * p["tol"] ** 2 for p in parts))
+        gold = gap - rss
+        question = (
+            "Using a statistical root-sum-square (RSS) stack-up that treats the shoulder-to-cover distance and every "
+            "part, counting each copy of a repeated part separately, as independent tolerances, what is the nominal "
+            "end play minus the RSS tolerance (in mm)?"
+        )
+    lines = []
+    for i, p in enumerate(parts, start=1):
+        if p["qty"] > 1:
+            lines.append(f"{i}. {p['qty']} x {p['name']}: {_f2(p['nom'])} ± {_f2(p['tol'])} mm each")
+        else:
+            lines.append(f"{i}. {p['name']}: {_f2(p['nom'])} ± {_f2(p['tol'])} mm")
+    prompt = (
+        f"A {context} carries a stack of parts clamped axially between the shaft shoulder and the inner face of the "
+        f"bearing cover. The shoulder-to-cover distance is {_f2(h)} ± {_f2(t_h)} mm. The parts, in order from the "
+        f"shoulder, are:\n" + "\n".join(lines) + "\n"
+        f"The axial space left over after the parts is the end play. {question} {_ANSWER_INSTRUCTION}"
     )
+    inputs = {"context": context, "h": h, "t_h": t_h, "parts": parts}
+    return subtype, _chain_sig(subtype, variant, inputs), prompt, gold, _numeric_meta("stackup", gold, 0.01, "mm", variant, inputs)
+
+
+def _gen_chain_dimension(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    """6 to 12 chain (incremental) dimensions with tolerances: distances, worst-case limits, edge distance, web."""
+    subtype = "chain_dimension"
+    n = rng.randint(6, 12)
+    segs = [_r2(rng.uniform(4.0, 32.0)) for _ in range(n)]
+    general = rng.random() < 0.35
+    if general:
+        t_all = rng.choice([0.05, 0.10, 0.15])
+        tols = [t_all] * n
+    else:
+        tols = [rng.choice([0.02, 0.03, 0.05, 0.08, 0.10]) for _ in range(n)]
+    length = _r2(sum(segs) + rng.uniform(5.0, 25.0))
+    t_len = rng.choice([0.10, 0.15, 0.20, 0.25])
+    d = rng.choice([3.2, 3.4, 4.5, 5.5, 6.6])
+    t_d = rng.choice([0.05, 0.08, 0.10])
+    variant = rng.choice(["nominal_between", "max_between", "min_between", "min_edge", "min_web"])
+
+    # Feature k sits at the end of segment k (segment 1 runs from the left edge to hole 1).
+    i = j = 0
+    if variant == "min_edge":
+        gold = (length - t_len) - (sum(segs) + sum(tols))
+        question = (
+            f"Using worst-case tolerances, what is the minimum possible distance from the center of hole {n} to the "
+            f"right edge of the strip (in mm)?"
+        )
+    else:
+        min_span = 2 if variant == "min_web" else 3
+        i = rng.randint(1, n - min_span)
+        j = rng.randint(i + min_span, n)
+        span = sum(segs[i:j])  # segments i+1 .. j
+        span_tol = sum(tols[i:j])
+        if variant == "nominal_between":
+            gold = span
+            question = f"What is the nominal center-to-center distance between hole {i} and hole {j} (in mm)?"
+        elif variant == "max_between":
+            gold = span + span_tol
+            question = (
+                f"Using worst-case tolerances, what is the maximum possible center-to-center distance between hole "
+                f"{i} and hole {j} (in mm)?"
+            )
+        elif variant == "min_between":
+            gold = span - span_tol
+            question = (
+                f"Using worst-case tolerances, what is the minimum possible center-to-center distance between hole "
+                f"{i} and hole {j} (in mm)?"
+            )
+        else:
+            gold = (span - span_tol) - (d + t_d)
+            question = (
+                f"Using worst-case tolerances (positions and hole diameters), what is the minimum possible "
+                f"edge-to-edge distance between hole {i} and hole {j} (in mm)?"
+            )
+    seg_txt = []
+    for k in range(n):
+        frm = "left edge" if k == 0 else f"hole {k}"
+        seg_txt.append(f"{frm} to hole {k + 1}: {_f2(segs[k])}" + ("" if general else f" ± {_f2(tols[k])}") + " mm")
+    tol_note = f" All chain dimensions are ± {_f2(tols[0])} mm." if general else ""
+    prompt = (
+        f"A laser-cut mounting strip has {n} holes on its centerline, all of diameter {_f2(d)} ± {_f2(t_d)} mm. The "
+        f"drawing locates them along X with chain (incremental) dimensions, each measured from the previous feature: "
+        + "; ".join(seg_txt)
+        + f".{tol_note} The strip's overall length, measured from the left edge, is {_f2(length)} ± {_f2(t_len)} mm. "
+        f"{question} {_ANSWER_INSTRUCTION}"
+    )
+    inputs = {"segs": segs, "tols": tols, "general": general, "length": length, "t_len": t_len, "d": d, "t_d": t_d,
+              "i": i, "j": j}
+    return subtype, _chain_sig(subtype, variant, inputs), prompt, gold, _numeric_meta("stackup", gold, 0.01, "mm", variant, inputs)
+
+
+def _gen_hole_groups(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    """A rail with two hole groups located from opposite ends: webs, hole positions and center distances."""
+    subtype = "hole_groups"
+    n_a = rng.randint(2, 6)
+    n_b = rng.randint(3, 7)
+    d_a = rng.choice([4.5, 5.5, 6.6, 9.0])
+    d_b = rng.choice([3.4, 4.5, 5.5, 6.6])
+    a0 = _r2(rng.uniform(6.0, 15.0))
+    p_a = _r2(rng.uniform(d_a + 5.0, 40.0))
+    x_a_last = a0 + (n_a - 1) * p_a
+    xb1 = _r2(x_a_last + rng.uniform(d_a / 2 + d_b / 2 + 4.0, 45.0))
+    b0 = _r2(rng.uniform(6.0, 15.0))
+    length = _r2(xb1 + (n_b - 1) * rng.uniform(d_b + 5.0, 40.0) + b0)
+    p_b = (length - b0 - xb1) / (n_b - 1)
+    variant = rng.choice(["ab_web", "b_kth_from_right", "a_to_b", "b_web"])
+    i = k = 0
+    if variant == "ab_web":
+        gold = xb1 - x_a_last - d_a / 2 - d_b / 2
+        question = (
+            f"What is the material web between the edge of the last group-A hole (hole A{n_a}) and the edge of the "
+            f"first group-B hole (hole B1) (in mm)?"
+        )
+    elif variant == "b_kth_from_right":
+        k = rng.randint(2, n_b - 1)
+        gold = length - (xb1 + (k - 1) * p_b)
+        question = f"What is the distance from the center of hole B{k} to the right end of the rail (in mm)?"
+    elif variant == "a_to_b":
+        i = rng.randint(1, n_a)
+        k = rng.randint(2, n_b)
+        gold = (xb1 + (k - 1) * p_b) - (a0 + (i - 1) * p_a)
+        question = f"What is the center-to-center distance between hole A{i} and hole B{k} (in mm)?"
+    else:
+        gold = p_b - d_b
+        question = "What is the material web between the edges of two adjacent group-B holes (in mm)?"
+    prompt = (
+        f"An aluminium extrusion rail is {_f2(length)} mm long, with X = 0.00 mm at its left end, and has two groups "
+        f"of holes on its centerline. Group A: {n_a} holes of diameter {_f2(d_a)} mm, numbered A1 to A{n_a} from the "
+        f"left; A1 is centered {_f2(a0)} mm from the left end and the rest follow at a pitch of {_f2(p_a)} mm. "
+        f"Group B: {n_b} holes of diameter {_f2(d_b)} mm, numbered B1 to B{n_b} from the left and equally spaced; "
+        f"B1 is centered at X = {_f2(xb1)} mm and B{n_b} is centered {_f2(b0)} mm from the right end. "
+        f"{question} {_ANSWER_INSTRUCTION}"
+    )
+    inputs = {"length": length, "n_a": n_a, "n_b": n_b, "d_a": d_a, "d_b": d_b, "a0": a0, "p_a": p_a, "xb1": xb1,
+              "b0": b0, "i": i, "k": k}
+    return subtype, _chain_sig(subtype, variant, inputs), prompt, gold, _numeric_meta("stackup", gold, 0.01, "mm", variant, inputs)
+
+
+_STACKUP_CHAIN_GENERATORS = {
+    "axial_stack": _gen_axial_stack,
+    "chain_dimension": _gen_chain_dimension,
+    "hole_groups": _gen_hole_groups,
+}
+
+
+def _gen_stackup_candidate(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    subtype = _weighted_subtype(rng, STACKUP_SUBTYPE_WEIGHTS)
+    if subtype in _STACKUP_CHAIN_GENERATORS:
+        return _STACKUP_CHAIN_GENERATORS[subtype](rng)
 
     if subtype == "enclosure_wall_clearance":
         variant = rng.choice(["pcb_width", "outer_width", "centered_x0"])
@@ -303,15 +555,284 @@ def _gen_stackup_candidate(rng: random.Random) -> Tuple[str, str, str, float, Di
 # =============================================================================
 
 
-def _gen_trig3d_candidate(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
-    subtype = rng.choice(
-        [
-            "rotated_box_extent",
-            "space_diagonal_3d",
-            "angled_bracket",
-            "kinematic_2link_arm",
-        ]
+def _sind(deg: float) -> float:
+    return math.sin(math.radians(deg))
+
+
+def _cosd(deg: float) -> float:
+    return math.cos(math.radians(deg))
+
+
+def _rot_extents(length: float, width: float, theta: float) -> Tuple[float, float]:
+    """Global X and Y extents of an L x W rectangle rotated by `theta` degrees."""
+    c, s = abs(_cosd(theta)), abs(_sind(theta))
+    return length * c + width * s, length * s + width * c
+
+
+def _angle_away_from(rng: random.Random, lo: float, hi: float, avoid: Sequence[float], margin: float) -> float:
+    """A 2-decimal angle in [lo, hi] at least `margin` degrees from each angle in `avoid`."""
+    while True:
+        a = _r2(rng.uniform(lo, hi))
+        if all(abs(a - v) >= margin for v in avoid):
+            return a
+
+
+def _gen_rotated_part_clearance(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    """Rotated rectangle extents feeding wall clearances in a pocket, or the gap between two rotated parts."""
+    subtype = "rotated_part_clearance"
+    variant = rng.choice(["pocket_min_clearance", "pair_gap"])
+    if variant == "pocket_min_clearance":
+        ln = _r2(rng.uniform(20.0, 120.0))
+        wd = _r2(rng.uniform(10.0, 70.0))
+        th = _angle_away_from(rng, 5.0, 175.0, (90.0,), 5.0)
+        ex, ey = _rot_extents(ln, wd, th)
+        cx = _r2(ex / 2 + rng.uniform(0.8, 8.0))
+        cy = _r2(ey / 2 + rng.uniform(0.8, 8.0))
+        pw = _r2(cx + ex / 2 + rng.uniform(0.8, 8.0))
+        ph = _r2(cy + ey / 2 + rng.uniform(0.8, 8.0))
+        gold = min(cx - ex / 2, pw - cx - ex / 2, cy - ey / 2, ph - cy - ey / 2)
+        prompt = (
+            f"A rectangular pocket spans X = 0.00 to {_f2(pw)} mm and Y = 0.00 to {_f2(ph)} mm. A rectangular "
+            f"component of length {_f2(ln)} mm (along its local X-axis) and width {_f2(wd)} mm (along its local "
+            f"Y-axis) is centered at ({_f2(cx)}, {_f2(cy)}) mm and rotated {_f2(th)} degrees counterclockwise about "
+            f"its center. Treating the component's footprint as its axis-aligned bounding box, what is the smallest "
+            f"clearance between the component and any of the four pocket walls (in mm)? {_ANSWER_INSTRUCTION}"
+        )
+        inputs = {"l": ln, "w": wd, "theta": th, "cx": cx, "cy": cy, "pw": pw, "ph": ph}
+    else:
+        l1, w1 = _r2(rng.uniform(20.0, 110.0)), _r2(rng.uniform(10.0, 60.0))
+        l2, w2 = _r2(rng.uniform(20.0, 110.0)), _r2(rng.uniform(10.0, 60.0))
+        t1 = _angle_away_from(rng, 5.0, 175.0, (90.0,), 5.0)
+        t2 = _angle_away_from(rng, 5.0, 175.0, (90.0,), 5.0)
+        ex1, _ = _rot_extents(l1, w1, t1)
+        ex2, _ = _rot_extents(l2, w2, t2)
+        c1 = _r2(rng.uniform(-20.0, 60.0))
+        c2 = _r2(c1 + ex1 / 2 + rng.uniform(1.0, 12.0) + ex2 / 2)
+        gold = (c2 - ex2 / 2) - (c1 + ex1 / 2)
+        prompt = (
+            f"Two rectangular components sit side by side on a fixture plate, both centered on the line Y = 0. "
+            f"Component 1 ({_f2(l1)} mm long along its local X-axis, {_f2(w1)} mm wide) is centered at X = {_f2(c1)} "
+            f"mm and rotated {_f2(t1)} degrees counterclockwise about its center. Component 2 ({_f2(l2)} mm long, "
+            f"{_f2(w2)} mm wide) is centered at X = {_f2(c2)} mm and rotated {_f2(t2)} degrees counterclockwise about "
+            f"its center. What is the X-direction gap between the axis-aligned bounding boxes of the two rotated "
+            f"components (in mm)? {_ANSWER_INSTRUCTION}"
+        )
+        inputs = {"l1": l1, "w1": w1, "t1": t1, "c1": c1, "l2": l2, "w2": w2, "t2": t2, "c2": c2}
+    return subtype, _chain_sig(subtype, variant, inputs), prompt, gold, _numeric_meta("trig3d", gold, 0.02, "mm", variant, inputs)
+
+
+_BOLT_COUNTS: Tuple[int, ...] = (3, 4, 5, 6, 8, 10, 12)  # 360 / n is a terminating decimal
+
+
+def _gen_bolt_circle_chain(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    """Bolt-circle hole positions feeding distances, ligaments and edge material."""
+    subtype = "bolt_circle_chain"
+    variant = rng.choice(["hole_to_dowel", "two_circle_ligament", "hole_to_edge"])
+    cx, cy = _r2(rng.uniform(60.0, 140.0)), _r2(rng.uniform(60.0, 140.0))
+
+    def circle(lo: float, hi: float, d_choices: Sequence[float]) -> Tuple[int, float, float, float]:
+        while True:
+            n = rng.choice(_BOLT_COUNTS)
+            bcd = _r2(rng.uniform(lo, hi))
+            d = rng.choice(d_choices)
+            if bcd * math.sin(math.pi / n) > d + 3.0:  # adjacent holes keep a real web
+                return n, bcd, _r2(rng.uniform(0.0, 360.0 / n)), d
+
+    if variant == "hole_to_dowel":
+        n, bcd, a0, d = circle(50.0, 160.0, (5.5, 6.6, 9.0, 11.0))
+        k = rng.randint(1, n)
+        ak = a0 + (k - 1) * 360.0 / n
+        xk, yk = cx + bcd / 2 * _cosd(ak), cy + bcd / 2 * _sind(ak)
+        dp = rng.choice([4.0, 5.0, 6.0, 8.0])
+        while True:
+            px = _r2(cx + rng.uniform(-0.75, 0.75) * bcd)
+            py = _r2(cy + rng.uniform(-0.75, 0.75) * bcd)
+            dist = math.hypot(xk - px, yk - py)
+            if dist - d / 2 - dp / 2 > 2.0:
+                break
+        gold = dist - d / 2 - dp / 2
+        prompt = (
+            f"A flange plate has a bolt circle of diameter {_f2(bcd)} mm centered at ({_f2(cx)}, {_f2(cy)}) mm with "
+            f"{n} equally spaced holes of diameter {_f2(d)} mm. The holes are numbered counterclockwise; hole 1 is at "
+            f"{_f2(a0)} degrees measured counterclockwise from the +X direction. A dowel hole of diameter {_f2(dp)} mm "
+            f"is centered at ({_f2(px)}, {_f2(py)}) mm. What is the edge-to-edge material ligament between bolt hole "
+            f"{k} and the dowel hole (in mm)? {_ANSWER_INSTRUCTION}"
+        )
+        inputs = {"cx": cx, "cy": cy, "bcd": bcd, "n": n, "a0": a0, "d": d, "k": k, "px": px, "py": py, "dp": dp}
+    elif variant == "two_circle_ligament":
+        while True:
+            n1, bcd1, a1, d1 = circle(40.0, 110.0, (4.5, 5.5, 6.6))
+            n2, bcd2, a2, d2 = circle(bcd1 + 2 * 9.0, bcd1 + 90.0, (6.6, 9.0, 11.0))
+            i = rng.randint(1, n1)
+            j = rng.randint(1, n2)
+            ai = a1 + (i - 1) * 360.0 / n1
+            aj = a2 + (j - 1) * 360.0 / n2
+            r1, r2 = bcd1 / 2, bcd2 / 2
+            dist = math.sqrt(r1 * r1 + r2 * r2 - 2.0 * r1 * r2 * _cosd(aj - ai))
+            if dist - d1 / 2 - d2 / 2 > 2.0:
+                break
+        gold = dist - d1 / 2 - d2 / 2
+        prompt = (
+            f"A hub flange has two concentric bolt circles centered at ({_f2(cx)}, {_f2(cy)}) mm. Inner circle: "
+            f"diameter {_f2(bcd1)} mm, {n1} equally spaced holes of diameter {_f2(d1)} mm, inner hole 1 at {_f2(a1)} "
+            f"degrees. Outer circle: diameter {_f2(bcd2)} mm, {n2} equally spaced holes of diameter {_f2(d2)} mm, "
+            f"outer hole 1 at {_f2(a2)} degrees. Angles are measured counterclockwise from the +X direction and holes "
+            f"are numbered counterclockwise on each circle. What is the edge-to-edge material ligament between inner "
+            f"hole {i} and outer hole {j} (in mm)? {_ANSWER_INSTRUCTION}"
+        )
+        inputs = {"cx": cx, "cy": cy, "bcd1": bcd1, "n1": n1, "a1": a1, "d1": d1, "i": i,
+                  "bcd2": bcd2, "n2": n2, "a2": a2, "d2": d2, "j": j}
+    else:
+        n, bcd, a0, d = circle(50.0, 160.0, (5.5, 6.6, 9.0, 11.0))
+        k = rng.randint(1, n)
+        ak = a0 + (k - 1) * 360.0 / n
+        xk, yk = cx + bcd / 2 * _cosd(ak), cy + bcd / 2 * _sind(ak)
+        # Each plate edge sits independently 4 to 25 mm beyond the outermost hole edge on that side.
+        x0 = _r2(cx - bcd / 2 - rng.uniform(d / 2 + 4.0, 25.0))
+        x1 = _r2(cx + bcd / 2 + rng.uniform(d / 2 + 4.0, 25.0))
+        y0 = _r2(cy - bcd / 2 - rng.uniform(d / 2 + 4.0, 25.0))
+        y1 = _r2(cy + bcd / 2 + rng.uniform(d / 2 + 4.0, 25.0))
+        gold = min(xk - x0, x1 - xk, yk - y0, y1 - yk) - d / 2
+        prompt = (
+            f"A rectangular mounting plate spans X = {_f2(x0)} to {_f2(x1)} mm and Y = {_f2(y0)} to {_f2(y1)} mm. It "
+            f"has a bolt circle of diameter {_f2(bcd)} mm centered at ({_f2(cx)}, {_f2(cy)}) mm with {n} equally "
+            f"spaced holes of diameter {_f2(d)} mm, numbered counterclockwise with hole 1 at {_f2(a0)} degrees "
+            f"measured counterclockwise from the +X direction. What is the smallest edge material, from the edge of "
+            f"hole {k} to the nearest plate edge (in mm)? {_ANSWER_INSTRUCTION}"
+        )
+        inputs = {"cx": cx, "cy": cy, "bcd": bcd, "n": n, "a0": a0, "d": d, "k": k, "x0": x0, "x1": x1, "y0": y0,
+                  "y1": y1}
+    return subtype, _chain_sig(subtype, variant, inputs), prompt, gold, _numeric_meta("trig3d", gold, 0.02, "mm", variant, inputs)
+
+
+def _linkage_joints(bx: float, by: float, links: Sequence[float], angles: Sequence[float]) -> List[Tuple[float, float]]:
+    """Joint positions (base excluded, tip last) of a planar serial arm with relative joint angles in degrees."""
+    pts: List[Tuple[float, float]] = []
+    x, y, a = bx, by, 0.0
+    for ln, rel in zip(links, angles):
+        a += rel
+        x, y = x + ln * _cosd(a), y + ln * _sind(a)
+        pts.append((x, y))
+    return pts
+
+
+def _gen_planar_linkage(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    """2- or 3-link planar arm from an offset base: intermediate joints feeding tip distances and clearances."""
+    subtype = "planar_linkage"
+    n_links = rng.choice([2, 3, 3])
+    variant = rng.choice(["tip_to_target", "joint_clearance", "tip_coord"] if n_links == 3 else
+                         ["tip_to_target", "joint_clearance"])
+    bx, by = _r2(rng.uniform(-60.0, 60.0)), _r2(rng.uniform(-40.0, 40.0))
+    links = [_r2(rng.uniform(30.0, 120.0)) for _ in range(n_links)]
+    angles = [_r2(rng.uniform(-20.0, 120.0))]
+    for _ in range(n_links - 1):
+        angles.append(_angle_away_from(rng, -130.0, 130.0, (0.0,), 10.0))
+    pts = _linkage_joints(bx, by, links, angles)
+    tip = pts[-1]
+    rel_txt = (
+        f"joint 2 is rotated {_f2(angles[1])} degrees relative to link 1"
+        + (f", and joint 3 is rotated {_f2(angles[2])} degrees relative to link 2" if n_links == 3 else "")
     )
+    link_txt = ", ".join(f"L{m + 1} = {_f2(v)} mm" for m, v in enumerate(links))
+    setup = (
+        f"A {n_links}-link planar robot arm has its base joint at ({_f2(bx)}, {_f2(by)}) mm and link lengths "
+        f"{link_txt}. Link 1 points at {_f2(angles[0])} degrees measured counterclockwise from +X; {rel_txt} "
+        f"(positive = counterclockwise, each relative angle measured from the direction of the previous link). "
+    )
+    extra: Dict[str, Any] = {}
+    if variant == "tip_to_target":
+        while True:
+            tx, ty = _r2(tip[0] + rng.uniform(-60.0, 60.0)), _r2(tip[1] + rng.uniform(-60.0, 60.0))
+            if math.hypot(tip[0] - tx, tip[1] - ty) > 5.0:
+                break
+        gold = math.hypot(tip[0] - tx, tip[1] - ty)
+        question = (
+            f"What is the straight-line distance (in mm) from the end of link {n_links} (the tool point) to the "
+            f"fixture point at ({_f2(tx)}, {_f2(ty)}) mm?"
+        )
+        extra = {"tx": tx, "ty": ty}
+    elif variant == "joint_clearance":
+        # 3 links: the wrist (joint 3, end of link 2). 2 links: the tool flange at the end of link 2.
+        jx, jy = pts[1]
+        rj = rng.choice([6.0, 8.0, 10.0, 12.5])
+        while True:
+            r_obs = _r2(rng.uniform(8.0, 30.0))
+            ox, oy = _r2(jx + rng.uniform(-70.0, 70.0)), _r2(jy + rng.uniform(-70.0, 70.0))
+            if math.hypot(jx - ox, jy - oy) - r_obs - rj > 2.0:
+                break
+        gold = math.hypot(jx - ox, jy - oy) - r_obs - rj
+        what = "joint 3 (the wrist, at the end of link 2)" if n_links == 3 else "the end of link 2 (the tool flange)"
+        question = (
+            f"A round housing of radius {_f2(rj)} mm is centered on {what}. A cylindrical post of radius "
+            f"{_f2(r_obs)} mm stands at ({_f2(ox)}, {_f2(oy)}) mm. What is the clearance between that housing and "
+            f"the post (in mm)?"
+        )
+        extra = {"rj": rj, "ox": ox, "oy": oy, "r_obs": r_obs}
+    else:
+        axis = rng.choice(["X", "Y"])
+        gold = tip[0] if axis == "X" else tip[1]
+        question = f"What is the {axis}-coordinate (in mm) of the end of link 3 (the tool point)?"
+        extra = {"axis": axis}
+    prompt = setup + f"{question} {_ANSWER_INSTRUCTION}"
+    inputs = {"bx": bx, "by": by, "links": links, "angles": angles, **extra}
+    return subtype, _chain_sig(subtype, variant, inputs), prompt, gold, _numeric_meta("trig3d", gold, 0.02, "mm", variant, inputs)
+
+
+def _gen_rotated_3d_distance(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    """A point rotated about a vertical or a horizontal axis, then a 3D sphere-to-sphere clearance."""
+    subtype = "rotated_3d_distance"
+    variant = rng.choice(["about_z", "about_x"])
+    th = _angle_away_from(rng, -150.0, 150.0, (0.0,), 8.0)
+    x, y, z = _r2(rng.uniform(-80.0, 80.0)), _r2(rng.uniform(-80.0, 80.0)), _r2(rng.uniform(0.0, 90.0))
+    r1 = rng.choice([2.0, 2.5, 3.0, 4.0, 5.0, 6.35])
+    r2 = rng.choice([3.0, 4.0, 5.0, 6.0, 8.0, 10.0])
+    if variant == "about_z":
+        ax, ay = _r2(rng.uniform(-40.0, 40.0)), _r2(rng.uniform(-40.0, 40.0))
+        u, v = x - ax, y - ay
+        p = (ax + u * _cosd(th) - v * _sind(th), ay + u * _sind(th) + v * _cosd(th), z)
+        axis_txt = (
+            f"a vertical axis (parallel to Z) through (X, Y) = ({_f2(ax)}, {_f2(ay)}) mm, by {_f2(th)} degrees "
+            f"(right-hand rule about +Z: positive is counterclockwise seen from above)"
+        )
+        pivot = {"ax": ax, "ay": ay}
+    else:
+        ay, az = _r2(rng.uniform(-40.0, 40.0)), _r2(rng.uniform(0.0, 60.0))
+        v, w = y - ay, z - az
+        p = (x, ay + v * _cosd(th) - w * _sind(th), az + v * _sind(th) + w * _cosd(th))
+        axis_txt = (
+            f"a horizontal hinge axis parallel to X through (Y, Z) = ({_f2(ay)}, {_f2(az)}) mm, by {_f2(th)} degrees "
+            f"(right-hand rule about +X: positive turns +Y toward +Z)"
+        )
+        pivot = {"ay": ay, "az": az}
+    while True:
+        qx, qy, qz = (_r2(p[0] + rng.uniform(-70.0, 70.0)), _r2(p[1] + rng.uniform(-70.0, 70.0)),
+                      _r2(p[2] + rng.uniform(-50.0, 50.0)))
+        dist = math.sqrt((p[0] - qx) ** 2 + (p[1] - qy) ** 2 + (p[2] - qz) ** 2)
+        if dist - r1 - r2 > 2.0:
+            break
+    gold = dist - r1 - r2
+    prompt = (
+        f"A probe arm carries a spherical stylus tip of radius {_f2(r1)} mm whose center is at ({_f2(x)}, {_f2(y)}, "
+        f"{_f2(z)}) mm. The arm swings rigidly about {axis_txt}. A fixture ball of radius {_f2(r2)} mm is centered at "
+        f"({_f2(qx)}, {_f2(qy)}, {_f2(qz)}) mm and does not move. After the rotation, what is the clearance (closest "
+        f"surface-to-surface distance) between the stylus tip and the fixture ball (in mm)? {_ANSWER_INSTRUCTION}"
+    )
+    inputs = {"x": x, "y": y, "z": z, "theta": th, "r1": r1, "r2": r2, "qx": qx, "qy": qy, "qz": qz, **pivot}
+    return subtype, _chain_sig(subtype, variant, inputs), prompt, gold, _numeric_meta("trig3d", gold, 0.02, "mm", variant, inputs)
+
+
+_TRIG3D_CHAIN_GENERATORS = {
+    "rotated_part_clearance": _gen_rotated_part_clearance,
+    "bolt_circle_chain": _gen_bolt_circle_chain,
+    "planar_linkage": _gen_planar_linkage,
+    "rotated_3d_distance": _gen_rotated_3d_distance,
+}
+
+
+def _gen_trig3d_candidate(rng: random.Random) -> Tuple[str, str, str, float, Dict[str, Any]]:
+    subtype = _weighted_subtype(rng, TRIG3D_SUBTYPE_WEIGHTS)
+    if subtype in _TRIG3D_CHAIN_GENERATORS:
+        return _TRIG3D_CHAIN_GENERATORS[subtype](rng)
 
     if subtype == "rotated_box_extent":
         L = _r2(rng.uniform(25.0, 140.0))

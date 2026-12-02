@@ -42,7 +42,8 @@ injected results instead of re-checking them.
 | 7. Merge | as step 4 | full checkpoint, published as the submission model |
 | 8. Eval | see below | JSON summary |
 
-`run_modal.py` runs all of this on one Modal B200 (`--stage smoke|data|sft|grpo|eval|publish|all`); see
+`run_modal.py` runs all of this on one Modal RTX PRO 6000 (`--stage smoke|data|sft|grpo|eval|publish|all`;
+`INLINE_CALC_GPU=<type>` picks another GPU type and adds a GPU tag to the smoke file names); see
 [Running on Modal](#running-on-modal) for resuming and monitoring. Round N > 1
 of GRPO starts from round N-1's merged model and trains on its own `offline_grpo_r<N>.jsonl` (the launcher
 writes a per-round copy of the config, because Halo does not take `dataset` on the command line).
@@ -68,7 +69,7 @@ assistant message shape. `test_chat_template.py` checks both against the downloa
 ### Benchmark
 
 `geo_bench.py` generates three tiers procedurally (no external data): `stackup` (dimension and tolerance
-stack-ups, ±0.01 mm), `trig3d` (3D trigonometry and 2-link kinematics, ±0.02 mm / ±0.05°) and `assembly`
+stack-ups, ±0.01 mm), `trig3d` (2D/3D trigonometry and planar kinematics, ±0.02 mm / ±0.05°) and `assembly`
 (parametric clash-free AABB assemblies checked at three slider settings). Assembly problems vary in
 arrangement axis, part count (4 to 9 parts) and fixed design constants; the gold answer is the split key, so no
 gold appears in two splits. Only the single `<answer>...</answer>` after the thinking is graded, with no
@@ -77,6 +78,27 @@ answer tags, no code fence). Because the base model habitually ends with a fence
 verifier also accepts, only when no answer tag appears after the thinking, exactly one ```` ```json ```` fence
 that is the last thing in the response. A second fence, an unlabelled or other-language fence, text after it,
 or a fence only inside the thinking fails; JSON elsewhere is never graded. Both arms use the same verifier.
+
+**Long chains (harder stack-up and trig tiers).** A first smoke run of the base model (5 problems per tier,
+calculator off) solved every stack-up problem, failed trig problems through reasoning shortcuts rather than
+arithmetic, and made almost no arithmetic errors on the short single-formula problems, so the calculator had
+little to fix. Real CAD work goes wrong in long chains of intermediate results, so about 70% of each numeric
+tier is now long multi-step chains of realistic 2-decimal millimetre dimensions and angles (not artificially
+ugly numbers): `axial_stack` (6 to 12 shaft parts, some repeated, nominal, worst-case or RSS end play),
+`chain_dimension` (6 to 12 toleranced chain dimensions: distances, worst-case limits, edge distance, web) and
+`hole_groups` (two hole groups located from opposite rail ends) in `stackup`; `rotated_part_clearance`
+(rotated extents, then wall clearances or the gap between two parts), `bolt_circle_chain` (hole positions,
+then a ligament or edge material), `planar_linkage` (2 or 3 links from an offset base, intermediate joints,
+then a distance or clearance) and `rotated_3d_distance` (a point rotated about a vertical or hinge axis, then a
+3D sphere clearance) in `trig3d`. The older single-formula subtypes stay in the mix at lower weight; the
+assembly tier is unchanged. Gold answers are float64 from the prompt's values; the tests check that a chain
+that reuses the calculator's rounded (7 significant digit) intermediates stays far inside tolerance for every
+subtype, and that every generated SFT trace passes the verifier. The target difficulty (about 30 to 60%
+base-model accuracy on `stackup` and `trig3d` with the calculator off, with most answers finished) is a
+guess until measured: calibrate it on the base model with the calculator off before any training, and fix the
+mix before any trained-model result is seen. In `run_modal.py` the data step fingerprints `geo_bench.py` and
+`generate_dataset.py`, and the eval and rollout steps `geo_bench.py`, so outputs from an older benchmark are
+refused (`--force` redoes them) instead of being skipped as done.
 
 ### Reward (`calc_reward.py`)
 
@@ -120,9 +142,14 @@ arms show how much of the change comes from the calculator and how much from the
 
 The predictions JSONL also records the injected strings (`injected_text`) per problem.
 
-Runtime estimate (not measured yet): Hugging Face `generate` on one B200 at batch 75. The base model thinks
-long, so a batch runs close to the 16k cap: roughly 15 to 30 minutes per seed, about 1 to 1.5 hours per base
-arm for three seeds. A trained model that thinks in a few hundred tokens should take minutes per arm.
+GPU: RTX PRO 6000 (96 GB; `hardware: RTX 6000 PRO` in `competition/submission.yaml`). On the same 15 smoke
+problems it generated about 180 tokens/s against about 133 on a B200, at $3.39/h against $7.49/h on Modal.
+Runtime estimate for a full arm (not measured yet): Hugging Face `generate` at batch 32 on the RTX PRO 6000
+(75 on a B200; table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`). The KV cache costs about
+0.6 GB per sequence at 16k tokens, so batch 32 needs about 40 GB with the weights. The base model thinks
+long, so a batch runs close to the 16k cap: roughly 30 to 60 minutes per seed, about 1.5 to 3 hours per base
+arm for three seeds. A trained model that thinks in a few hundred tokens should take minutes per arm. Smoke
+results and markers carry the GPU type in their names (`smoke_n2_rtxpro6000_base_on`).
 
 ## Running on Modal
 
@@ -165,7 +192,8 @@ modal app stop ap-XXXX                                # stop it; a rerun resumes
 
 ```bash
 cd projects/inline_calc
-python3 test_geo_bench.py        # benchmark, verifier, adversarial cases, reward loopholes, data rows, gate data
+python3 test_geo_bench.py        # benchmark, verifier, adversarial cases, long-chain rounding margins and shortcuts,
+                                 # all SFT traces verified, reward loopholes, data rows, gate data
 python3 test_chat_template.py    # SFT and GRPO rows render one think block under the real template
 python3 test_inline_fixes.py     # result precision, where the calculator fires, assembly answer format, loss mask
 python3 test_resume.py           # durable JSONL, fingerprints, stage markers, stall watchdog, eval/rollout resume

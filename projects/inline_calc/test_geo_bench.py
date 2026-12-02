@@ -628,5 +628,182 @@ class TestGeoBench(unittest.TestCase):
             mask_empty = graft_common.build_completion_loss_mask(tok, prompt_msgs, msg, gen_text, [])
             self.assertEqual(mask_empty, [1] * len(comp_ids))
 
+
+_CHAIN_SUBTYPES = {
+    "stackup": {"axial_stack", "chain_dimension", "hole_groups"},
+    "trig3d": {"rotated_part_clearance", "bolt_circle_chain", "planar_linkage", "rotated_3d_distance"},
+}
+
+
+def _chain_answer(answer: str) -> float:
+    return float(answer.strip()[len("<answer>") : -len("</answer>")])
+
+
+def _shortcut_answers(p: geo_bench.GeoProblem) -> List[Tuple[str, float]]:
+    """Plausible wrong answers for a long-chain problem (a skipped step or a miscounted term), each one a fixed
+    distance from the gold by construction. Subtypes and variants without such a guaranteed separation return none."""
+    meta = p.verifier_meta
+    out: List[Tuple[str, float]] = []
+    if "inputs" not in meta:  # the short single-formula subtypes are covered by the tier-wide tests above
+        return out
+    v, inp, gold = meta["variant"], meta["inputs"], float(p.gold_answer)
+    if p.subtype == "axial_stack":
+        parts = inp["parts"]
+        nominal = inp["h"] - sum(q["qty"] * q["nom"] for q in parts)
+        if v == "nominal" and any(q["qty"] > 1 for q in parts):
+            out.append(("repeated part counted once", inp["h"] - sum(q["nom"] for q in parts)))
+        if v != "nominal":
+            out.append(("nominal instead of the tolerance stack", nominal))
+        if v == "min_worst":
+            out.append(("bore tolerance ignored", gold + inp["t_h"]))
+        if v == "max_worst":
+            out.append(("bore tolerance ignored", gold - inp["t_h"]))
+        if v == "min_rss":
+            worst = (inp["h"] - inp["t_h"]) - sum(q["qty"] * (q["nom"] + q["tol"]) for q in parts)
+            out.append(("worst case instead of RSS", worst))
+    elif p.subtype == "chain_dimension":
+        segs, tols, i, j = inp["segs"], inp["tols"], inp["i"], inp["j"]
+        if v == "min_edge":
+            out.append(("nominal edge distance", inp["length"] - sum(segs)))
+        else:
+            out.append(("one chain dimension too many", gold + segs[i - 1]))
+            out.append(("one chain dimension too few", gold - segs[j - 1]))
+            if v in ("min_between", "max_between", "min_web"):
+                out.append(("tolerances ignored", gold + (sum(tols[i:j]) if v != "max_between" else -sum(tols[i:j]))))
+    elif p.subtype == "hole_groups":
+        if v == "ab_web":
+            out.append(("center distance instead of web", gold + inp["d_a"] / 2 + inp["d_b"] / 2))
+        elif v == "b_web":
+            out.append(("pitch instead of web", gold + inp["d_b"]))
+        else:
+            p_b = (inp["length"] - inp["b0"] - inp["xb1"]) / (inp["n_b"] - 1)
+            out.append(("hole index off by one", gold + (p_b if v == "a_to_b" else -p_b)))
+    elif p.subtype == "rotated_part_clearance":
+        if v == "pocket_min_clearance":
+            ex, ey = geo_bench._rot_extents(inp["l"], inp["w"], inp["theta"])
+            out.append(("full extent instead of half", min(inp["cx"] - ex, inp["pw"] - inp["cx"] - ex,
+                                                            inp["cy"] - ey, inp["ph"] - inp["cy"] - ey)))
+        else:
+            ex1, _ = geo_bench._rot_extents(inp["l1"], inp["w1"], inp["t1"])
+            ex2, _ = geo_bench._rot_extents(inp["l2"], inp["w2"], inp["t2"])
+            out.append(("full extents instead of halves", gold - (ex1 + ex2) / 2))
+    elif p.subtype == "bolt_circle_chain":
+        if v == "hole_to_dowel":
+            out.append(("dowel radius not subtracted", gold + inp["dp"] / 2))
+        elif v == "two_circle_ligament":
+            out.append(("center distance instead of ligament", gold + inp["d1"] / 2 + inp["d2"] / 2))
+        else:
+            out.append(("hole radius not subtracted", gold + inp["d"] / 2))
+    elif p.subtype == "planar_linkage":
+        if v == "joint_clearance":
+            out.append(("housing radius not subtracted", gold + inp["rj"]))
+    elif p.subtype == "rotated_3d_distance":
+        out.append(("one sphere radius subtracted", gold + inp["r2"]))
+        out.append(("center distance", gold + inp["r1"] + inp["r2"]))
+    return out
+
+
+class TestLongChains(unittest.TestCase):
+    """The long multi-step subtypes: mix, exact gold, rounded-chain margin, SFT traces and shortcut rejection."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.by_split = {s: geo_bench.generate_benchmark(split=s, per_tier=200, tiers=("stackup", "trig3d"))
+                        for s in geo_bench.SPLITS}
+
+    def test_01_mix_shifted_to_long_chains(self) -> None:
+        """Every subtype is generated, and the long-chain subtypes carry most of the stackup and trig3d tiers."""
+        for tier, chain in _CHAIN_SUBTYPES.items():
+            weights = dict(geo_bench.STACKUP_SUBTYPE_WEIGHTS if tier == "stackup" else geo_bench.TRIG3D_SUBTYPE_WEIGHTS)
+            self.assertLessEqual(chain, set(weights))
+            for split, probs in self.by_split.items():
+                tier_probs = [p for p in probs if p.tier == tier]
+                self.assertEqual({p.subtype for p in tier_probs}, set(weights), f"{tier}/{split}")
+                share = sum(p.subtype in chain for p in tier_probs) / len(tier_probs)
+                self.assertGreater(share, 0.55, f"{tier}/{split}: long-chain share {share:.2f}")
+        for p in self.by_split["test"]:
+            if p.subtype == "axial_stack":
+                self.assertTrue(6 <= len(p.verifier_meta["inputs"]["parts"]) <= 12)
+            if p.subtype == "chain_dimension":
+                self.assertTrue(6 <= len(p.verifier_meta["inputs"]["segs"]) <= 12)
+
+    def test_02_inputs_are_two_decimal_and_prompt_matches(self) -> None:
+        """Every numeric input is a 2-decimal value that appears verbatim in the prompt (the gold uses only those)."""
+
+        def floats(x):
+            if isinstance(x, bool) or isinstance(x, str):
+                return
+            if isinstance(x, float):
+                yield x
+            elif isinstance(x, dict):
+                for y in x.values():
+                    yield from floats(y)
+            elif isinstance(x, list):
+                for y in x:
+                    yield from floats(y)
+
+        for p in self.by_split["test"]:
+            if p.subtype not in _CHAIN_SUBTYPES[p.tier]:
+                continue
+            for x in floats(p.verifier_meta["inputs"]):
+                self.assertEqual(x, round(x, 2), p.id)
+                self.assertIn(f"{x:.2f}", p.prompt, f"{p.id}: {x}")
+
+    def test_03_rounded_intermediate_chain_within_tolerance(self) -> None:
+        """Chaining the calculator's formatted (7 significant digit) intermediates lands well inside tolerance,
+        for every subtype of both numeric tiers, across all splits."""
+        import generate_dataset
+
+        worst: Dict[str, float] = {}
+        count: Dict[str, int] = {}
+        for probs in self.by_split.values():
+            for p in probs:
+                _, answer, eq_calls = generate_dataset.build_sft_trace(p)
+                self.assertGreaterEqual(eq_calls, 1)
+                err = abs(_chain_answer(answer) - float(p.gold_answer)) / p.verifier_meta["tol"]
+                worst[p.subtype] = max(worst.get(p.subtype, 0.0), err)
+                count[p.subtype] = count.get(p.subtype, 0) + 1
+        all_subtypes = {n for n, _ in geo_bench.STACKUP_SUBTYPE_WEIGHTS + geo_bench.TRIG3D_SUBTYPE_WEIGHTS}
+        self.assertEqual(set(worst), all_subtypes)
+        for sub, e in worst.items():
+            self.assertGreaterEqual(count[sub], 20, sub)
+            self.assertLess(e, 0.1, f"{sub}: rounded chain error {e:.4f} x tol")
+        print("[CHAIN] worst rounded-chain error / tol: " + ", ".join(f"{k}={v:.4f}" for k, v in sorted(worst.items())))
+
+    def test_04_all_generated_sft_traces_pass(self) -> None:
+        """100% of the SFT rows the dataset generator writes (default train + val sizes) pass the verifier, and no
+        trace writes a negative operand unparenthesized (`145.00 - -15.0`, `x + -3`)."""
+        import generate_dataset
+
+        total = passed = 0
+        for split, n in (("train", 1200), ("val", 150)):
+            for prob in generate_dataset._generate_split(split, n):
+                reasoning, answer, _ = generate_dataset.build_sft_trace(prob)
+                for bad in ("- -", "+ -"):
+                    self.assertNotIn(bad, reasoning, prob.id)
+                res = geo_bench.verify_prediction(generate_dataset.render_completion_text(reasoning, answer),
+                                                  prob.verifier_meta)
+                total += 1
+                passed += int(res.passed and res.reward == 1.0)
+        self.assertEqual(passed, total)
+        print(f"[SFT] verified traces: {passed}/{total} (100.0%)")
+
+    def test_05_adversarial_shortcuts_rejected(self) -> None:
+        """Typical long-chain slips (a dropped tolerance, one radius instead of two, an off-by-one hole) fail."""
+        n_checked: Dict[str, int] = {}
+        for p in self.by_split["test"]:
+            for name, wrong in _shortcut_answers(p):
+                res = geo_bench.verify_problem(p, f"<answer>{wrong:.4f}</answer>")
+                self.assertFalse(res.passed, f"{p.id} ({p.subtype}/{p.verifier_meta['variant']}): {name} passed")
+                self.assertLess(res.reward, 0.5)
+                n_checked[p.subtype] = n_checked.get(p.subtype, 0) + 1
+        self.assertEqual(set(n_checked), _CHAIN_SUBTYPES["stackup"] | _CHAIN_SUBTYPES["trig3d"])
+        print(f"[ADV-CHAIN] rejected shortcuts per subtype: {dict(sorted(n_checked.items()))}")
+
+    def test_06_disjoint_splits(self) -> None:
+        """Long-chain problems keep zero prompt and signature overlap across splits."""
+        geo_bench.assert_no_split_overlap(self.by_split["train"], self.by_split["val"], self.by_split["test"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

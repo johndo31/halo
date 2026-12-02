@@ -44,7 +44,238 @@ def _eval_inline(expr: str) -> Tuple[str, str]:
     return f"{expr} = {val_str}", val_str
 
 
+def _v(x: float) -> str:
+    """A 2-decimal input as written in the prompt, parenthesized when negative so it can follow an operator."""
+    s = f"{x:.2f}"
+    return f"({s})" if x < 0 else s
+
+
+def _w(result: str) -> str:
+    """A calculator result reused in a later expression, parenthesized when negative."""
+    return f"({result})" if result.startswith("-") else result
+
+
+def _sum_expr(terms: Sequence[str]) -> str:
+    return " + ".join(terms)
+
+
+class _Chain:
+    """Collects `Label: expr = result` lines; each result is the calculator's formatted value, reused verbatim."""
+
+    def __init__(self) -> None:
+        self.steps: List[str] = []
+        self.calls = 0
+
+    def calc(self, label: str, expr: str, unit: str = " mm") -> str:
+        line, val = _eval_inline(expr)
+        self.calls += 1
+        self.steps.append(f"{label}: {line}{unit}.")
+        return val
+
+    def done(self, ans: str) -> Tuple[str, str, int]:
+        return "\n".join(self.steps), f"<answer>{ans}</answer>", self.calls
+
+
+def _trace_axial_stack(variant: str, inp: Mapping[str, Any]) -> Tuple[str, str, int]:
+    ch = _Chain()
+    parts = inp["parts"]
+    nom_terms = [f"{p['qty']} * {_v(p['nom'])}" if p["qty"] > 1 else _v(p["nom"]) for p in parts]
+    nom_sum = ch.calc("Nominal part stack", _sum_expr(nom_terms))
+    h, t_h = _v(inp["h"]), _v(inp["t_h"])
+    if variant == "nominal":
+        return ch.done(ch.calc("Nominal end play", f"{h} - {nom_sum}"))
+    if variant in ("min_worst", "max_worst"):
+        tol_terms = [f"{p['qty']} * {_v(p['tol'])}" if p["qty"] > 1 else _v(p["tol"]) for p in parts]
+        tol_sum = ch.calc("Part tolerances, worst case", _sum_expr(tol_terms))
+        if variant == "min_worst":
+            ans = ch.calc("Minimum end play (shortest bore, longest parts)", f"({h} - {t_h}) - ({nom_sum} + {tol_sum})")
+        else:
+            ans = ch.calc("Maximum end play (longest bore, shortest parts)", f"({h} + {t_h}) - ({nom_sum} - {tol_sum})")
+        return ch.done(ans)
+    sq_terms = [f"{t_h}^2"] + [f"{p['qty']} * {_v(p['tol'])}^2" if p["qty"] > 1 else f"{_v(p['tol'])}^2" for p in parts]
+    sq = ch.calc("Sum of squared tolerances", _sum_expr(sq_terms), unit=" mm^2")
+    rss = ch.calc("RSS tolerance", f"sqrt({sq})")
+    gap = ch.calc("Nominal end play", f"{h} - {nom_sum}")
+    return ch.done(ch.calc("Statistical minimum end play", f"{gap} - {rss}"))
+
+
+def _trace_chain_dimension(variant: str, inp: Mapping[str, Any]) -> Tuple[str, str, int]:
+    ch = _Chain()
+    segs, tols, general = inp["segs"], inp["tols"], inp["general"]
+    if variant == "min_edge":
+        lo, hi, what = 0, len(segs), f"Left edge to hole {len(segs)}"
+    else:
+        lo, hi, what = inp["i"], inp["j"], f"Hole {inp['i']} to hole {inp['j']}"
+    span = ch.calc(f"{what}, nominal (chain dimensions {lo + 1} to {hi})", _sum_expr([_v(s) for s in segs[lo:hi]]))
+    if variant == "nominal_between":
+        return ch.done(span)
+    n_seg = hi - lo
+    tol_expr = f"{n_seg} * {_v(tols[0])}" if general else _sum_expr([_v(t) for t in tols[lo:hi]])
+    span_tol = ch.calc(f"Tolerance of those {n_seg} chain dimensions, worst case", tol_expr)
+    if variant == "max_between":
+        return ch.done(ch.calc("Maximum distance", f"{span} + {span_tol}"))
+    if variant == "min_between":
+        return ch.done(ch.calc("Minimum distance", f"{span} - {span_tol}"))
+    if variant == "min_edge":
+        return ch.done(ch.calc(
+            "Minimum edge distance (shortest strip)", f"({_v(inp['length'])} - {_v(inp['t_len'])}) - ({span} + {span_tol})"
+        ))
+    return ch.done(ch.calc(
+        "Minimum web (closest centers, largest holes)", f"({span} - {span_tol}) - ({_v(inp['d'])} + {_v(inp['t_d'])})"
+    ))
+
+
+def _trace_hole_groups(variant: str, inp: Mapping[str, Any]) -> Tuple[str, str, int]:
+    ch = _Chain()
+    length, xb1, b0 = _v(inp["length"]), _v(inp["xb1"]), _v(inp["b0"])
+    n_a, n_b = inp["n_a"], inp["n_b"]
+
+    def a_pos(i: int) -> str:
+        if i == 1:
+            return _v(inp["a0"])
+        return ch.calc(f"Hole A{i} X", f"{_v(inp['a0'])} + {i - 1} * {_v(inp['p_a'])}")
+
+    def b_pitch() -> str:
+        return ch.calc(f"Group B pitch over {n_b - 1} intervals", f"({length} - {b0} - {xb1}) / {n_b - 1}")
+
+    def b_pos(k: int, pitch: str) -> str:
+        return ch.calc(f"Hole B{k} X", f"{xb1} + {k - 1} * {pitch}")
+
+    if variant == "ab_web":
+        xa = a_pos(n_a)
+        return ch.done(ch.calc(f"Web A{n_a} to B1", f"{xb1} - {xa} - {_v(inp['d_a'])} / 2 - {_v(inp['d_b'])} / 2"))
+    if variant == "b_kth_from_right":
+        k = inp["k"]
+        xk = b_pos(k, b_pitch())
+        return ch.done(ch.calc(f"Hole B{k} to right end", f"{length} - {xk}"))
+    if variant == "a_to_b":
+        i, k = inp["i"], inp["k"]
+        xa = a_pos(i)
+        xk = b_pos(k, b_pitch())
+        return ch.done(ch.calc(f"A{i} to B{k}", f"{xk} - {xa}"))
+    pitch = b_pitch()
+    return ch.done(ch.calc("Web between adjacent B holes", f"{pitch} - {_v(inp['d_b'])}"))
+
+
+def _trace_rotated_part_clearance(variant: str, inp: Mapping[str, Any]) -> Tuple[str, str, int]:
+    ch = _Chain()
+    if variant == "pocket_min_clearance":
+        ln, wd, th = _v(inp["l"]), _v(inp["w"]), _v(inp["theta"])
+        cx, cy, pw, ph = _v(inp["cx"]), _v(inp["cy"]), _v(inp["pw"]), _v(inp["ph"])
+        ex = ch.calc("Rotated X extent", f"rot_extent({ln}, {wd}, {th})")
+        ey = ch.calc("Rotated Y extent", f"rot_extent({wd}, {ln}, {th})")
+        left = ch.calc("Left wall clearance", f"{cx} - {ex} / 2")
+        right = ch.calc("Right wall clearance", f"{pw} - {cx} - {ex} / 2")
+        bottom = ch.calc("Bottom wall clearance", f"{cy} - {ey} / 2")
+        top = ch.calc("Top wall clearance", f"{ph} - {cy} - {ey} / 2")
+        return ch.done(ch.calc("Smallest clearance", f"min({_w(left)}, {_w(right)}, {_w(bottom)}, {_w(top)})"))
+    ex1 = ch.calc("Component 1 X extent", f"rot_extent({_v(inp['l1'])}, {_v(inp['w1'])}, {_v(inp['t1'])})")
+    ex2 = ch.calc("Component 2 X extent", f"rot_extent({_v(inp['l2'])}, {_v(inp['w2'])}, {_v(inp['t2'])})")
+    right1 = ch.calc("Component 1 right side", f"{_v(inp['c1'])} + {ex1} / 2")
+    left2 = ch.calc("Component 2 left side", f"{_v(inp['c2'])} - {ex2} / 2")
+    return ch.done(ch.calc("Gap", f"{_w(left2)} - {_w(right1)}"))
+
+
+def _hole_angle(ch: _Chain, label: str, a0: float, k: int, n: int) -> str:
+    if k == 1:
+        return _v(a0)
+    return ch.calc(f"{label} angle", f"{_v(a0)} + {k - 1} * 360 / {n}", unit=" deg")
+
+
+def _trace_bolt_circle_chain(variant: str, inp: Mapping[str, Any]) -> Tuple[str, str, int]:
+    ch = _Chain()
+    cx, cy = _v(inp["cx"]), _v(inp["cy"])
+    if variant == "two_circle_ligament":
+        i, j = inp["i"], inp["j"]
+        ai = _hole_angle(ch, f"Inner hole {i}", inp["a1"], i, inp["n1"])
+        aj = _hole_angle(ch, f"Outer hole {j}", inp["a2"], j, inp["n2"])
+        r1, r2 = f"{_v(inp['bcd1'])} / 2", f"{_v(inp['bcd2'])} / 2"
+        dist = ch.calc(
+            "Center distance (law of cosines)",
+            f"sqrt(({r1})^2 + ({r2})^2 - 2 * ({r1}) * ({r2}) * cosd({aj} - {ai}))",
+        )
+        return ch.done(ch.calc("Ligament", f"{dist} - {_v(inp['d1'])} / 2 - {_v(inp['d2'])} / 2"))
+    k = inp["k"]
+    ak = _hole_angle(ch, f"Hole {k}", inp["a0"], k, inp["n"])
+    r = f"{_v(inp['bcd'])} / 2"
+    xk = _w(ch.calc(f"Hole {k} X", f"{cx} + {r} * cosd({ak})"))  # reused after a minus sign
+    yk = _w(ch.calc(f"Hole {k} Y", f"{cy} + {r} * sind({ak})"))
+    if variant == "hole_to_dowel":
+        dist = ch.calc("Center distance to dowel", f"sqrt(({xk} - {_v(inp['px'])})^2 + ({yk} - {_v(inp['py'])})^2)")
+        return ch.done(ch.calc("Ligament", f"{dist} - {_v(inp['d'])} / 2 - {_v(inp['dp'])} / 2"))
+    near = ch.calc(
+        "Nearest plate edge distance",
+        f"min({xk} - {_v(inp['x0'])}, {_v(inp['x1'])} - {xk}, {yk} - {_v(inp['y0'])}, {_v(inp['y1'])} - {yk})",
+    )
+    return ch.done(ch.calc("Edge material", f"{near} - {_v(inp['d'])} / 2"))
+
+
+def _trace_planar_linkage(variant: str, inp: Mapping[str, Any]) -> Tuple[str, str, int]:
+    ch = _Chain()
+    links, rel = inp["links"], inp["angles"]
+    n = len(links)
+    x, y = _v(inp["bx"]), _v(inp["by"])
+    ang = _v(rel[0])
+    last = 1 if variant == "joint_clearance" else n - 1  # stop at the point the question is about (end of link 2)
+    for m in range(last + 1):
+        if m > 0:
+            ang = ch.calc(f"Link {m + 1} absolute angle", f"{_w(ang)} + {_v(rel[m])}", unit=" deg")
+        name = "Tool point" if m == n - 1 else f"Joint {m + 2}"
+        x = ch.calc(f"{name} X", f"{_w(x)} + {_v(links[m])} * cosd({_w(ang)})")
+        y = ch.calc(f"{name} Y", f"{_w(y)} + {_v(links[m])} * sind({_w(ang)})")
+    if variant == "tip_coord":
+        return ch.done(x if inp["axis"] == "X" else y)
+    if variant == "tip_to_target":
+        return ch.done(ch.calc("Distance to fixture point", f"sqrt(({x} - {_v(inp['tx'])})^2 + ({y} - {_v(inp['ty'])})^2)"))
+    dist = ch.calc("Housing center to post center", f"sqrt(({x} - {_v(inp['ox'])})^2 + ({y} - {_v(inp['oy'])})^2)")
+    return ch.done(ch.calc("Clearance", f"{dist} - {_v(inp['r_obs'])} - {_v(inp['rj'])}"))
+
+
+def _trace_rotated_3d_distance(variant: str, inp: Mapping[str, Any]) -> Tuple[str, str, int]:
+    ch = _Chain()
+    th = _v(inp["theta"])
+    x, y, z = _v(inp["x"]), _v(inp["y"]), _v(inp["z"])
+    if variant == "about_z":
+        ax, ay = _v(inp["ax"]), _v(inp["ay"])
+        u = _w(ch.calc("Offset from axis, X", f"{x} - {ax}"))
+        v = _w(ch.calc("Offset from axis, Y", f"{y} - {ay}"))
+        px = ch.calc("Rotated X", f"{ax} + {u} * cosd({th}) - {v} * sind({th})")
+        py = ch.calc("Rotated Y", f"{ay} + {u} * sind({th}) + {v} * cosd({th})")
+        pz = z
+    else:
+        ay, az = _v(inp["ay"]), _v(inp["az"])
+        v = _w(ch.calc("Offset from hinge, Y", f"{y} - {ay}"))
+        w = _w(ch.calc("Offset from hinge, Z", f"{z} - {az}"))
+        px = x
+        py = ch.calc("Rotated Y", f"{ay} + {v} * cosd({th}) - {w} * sind({th})")
+        pz = ch.calc("Rotated Z", f"{az} + {v} * sind({th}) + {w} * cosd({th})")
+    dist = ch.calc(
+        "Center distance",
+        f"sqrt(({px} - {_v(inp['qx'])})^2 + ({py} - {_v(inp['qy'])})^2 + ({pz} - {_v(inp['qz'])})^2)",
+    )
+    return ch.done(ch.calc("Clearance", f"{dist} - {_v(inp['r1'])} - {_v(inp['r2'])}"))
+
+
+# Long-chain subtypes build their traces from `verifier_meta["inputs"]`; the older subtypes parse the signature.
+CHAIN_TRACE_BUILDERS = {
+    "axial_stack": _trace_axial_stack,
+    "chain_dimension": _trace_chain_dimension,
+    "hole_groups": _trace_hole_groups,
+    "rotated_part_clearance": _trace_rotated_part_clearance,
+    "bolt_circle_chain": _trace_bolt_circle_chain,
+    "planar_linkage": _trace_planar_linkage,
+    "rotated_3d_distance": _trace_rotated_3d_distance,
+}
+
+
+def _build_chain_trace(problem: GeoProblem) -> Tuple[str, str, int]:
+    meta = problem.verifier_meta
+    return CHAIN_TRACE_BUILDERS[problem.subtype](meta["variant"], meta["inputs"])
+
+
 def _build_stackup_trace(problem: GeoProblem) -> Tuple[str, str, int]:
+    if problem.subtype in CHAIN_TRACE_BUILDERS:
+        return _build_chain_trace(problem)
     parts = problem.signature.split(":")
     subtype = parts[0]
     steps: List[str] = []
@@ -129,6 +360,8 @@ def _build_stackup_trace(problem: GeoProblem) -> Tuple[str, str, int]:
 
 
 def _build_trig3d_trace(problem: GeoProblem) -> Tuple[str, str, int]:
+    if problem.subtype in CHAIN_TRACE_BUILDERS:
+        return _build_chain_trace(problem)
     parts = problem.signature.split(":")
     subtype = parts[0]
     steps: List[str] = []
