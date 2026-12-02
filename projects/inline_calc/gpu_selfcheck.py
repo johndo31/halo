@@ -76,9 +76,12 @@ def compare_runs(
     b: Mapping[Hashable, Sequence[int]],
     *,
     fail_before: int,
+    prompt_tokens: Optional[Mapping[Hashable, int]] = None,
 ) -> Tuple[Dict[str, Any], List[str], List[str]]:
     """Per-problem first divergence of `b` from `a` (same keys). A divergence before `fail_before` fails, one before
-    EARLY_BUG is labelled a likely bug, one before STRICT_PREFIX (but allowed) warns, later ones are only reported."""
+    EARLY_BUG is labelled a likely bug, one before STRICT_PREFIX (but allowed) warns, later ones are only reported.
+    With `prompt_tokens`, each problem's prompt length is recorded and named in its messages (does a shorter prompt,
+    i.e. a more left-padded row, diverge?)."""
     failures: List[str] = []
     warnings: List[str] = []
     per: Dict[str, Any] = {}
@@ -89,14 +92,19 @@ def compare_runs(
         cls = classify(idx)
         per[str(key)] = {"first_divergence": "identical" if idx is None else idx, "class": cls,
                          "len_a": len(a[key]), "len_b": len(b[key])}
+        prompt = ""
+        if prompt_tokens is not None and key in prompt_tokens:
+            per[str(key)]["prompt_tokens"] = prompt_tokens[key]
+            prompt = f" (prompt {prompt_tokens[key]} tokens)"
         if idx is None:
             continue
         if idx < EARLY_BUG:
-            failures.append(f"{name}: {key} diverges at token {idx} (< {EARLY_BUG}): likely a positions/mask bug")
+            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {EARLY_BUG}): likely a positions/mask "
+                            f"bug")
         elif idx < fail_before:
-            failures.append(f"{name}: {key} diverges at token {idx} (< {fail_before})")
+            failures.append(f"{name}: {key}{prompt} diverges at token {idx} (< {fail_before})")
         elif idx < STRICT_PREFIX:
-            warnings.append(f"{name}: {key} diverges at token {idx} (< {STRICT_PREFIX})")
+            warnings.append(f"{name}: {key}{prompt} diverges at token {idx} (< {STRICT_PREFIX})")
     divs = [v["first_divergence"] for v in per.values() if v["first_divergence"] != "identical"]
     summary = {"problems": len(per), "identical": len(per) - len(divs),
                "min_divergence": min(divs) if divs else None, "per_problem": per}
@@ -290,7 +298,10 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
     print(f"[selfcheck] env {json.dumps(report['env'])}", flush=True)
 
     records = build_eval_records(split="test", per_tier=2)  # first 2 per tier, in tier order
-    report["problems"] = [{"id": r["id"], "tier": r["tier"], "subtype": r.get("subtype", "")} for r in records]
+    prompt_tokens = {r["id"]: len(tok(ev.render_generation_prompt(tok, r["prompt"]), add_special_tokens=False)
+                                  ["input_ids"]) for r in records}
+    report["problems"] = [{"id": r["id"], "tier": r["tier"], "subtype": r.get("subtype", ""),
+                           "prompt_tokens": prompt_tokens[r["id"]]} for r in records]
     keys = [r["id"] for r in records]
     greedy_budgets = budgets_for(keys, args.max_new_tokens, GREEDY_BUDGET_FRACTIONS)
     report["greedy_budgets"] = greedy_budgets
@@ -364,7 +375,8 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         warns: List[str] = []
         for name, a, b in (("slots6_vs_reference", ref, ids6), ("slots2_vs_reference", ref, ids2),
                            ("slots2_vs_slots6", ids6, ids2)):
-            summary, f, w = compare_runs(f"greedy_off {name}", a, b, fail_before=STRICT_PREFIX)
+            summary, f, w = compare_runs(f"greedy_off {name}", a, b, fail_before=STRICT_PREFIX,
+                                         prompt_tokens=prompt_tokens)
             body[name] = summary
             fails += f
             warns += w
@@ -376,7 +388,8 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         s1 = backend_run(GreedyRowBackend, "on", jobs, 1, args.max_new_tokens, greedy_budgets, "greedy_on_slots1")
         s3 = backend_run(GreedyRowBackend, "on", jobs, 3, args.max_new_tokens, greedy_budgets, "greedy_on_slots3")
         summary, fails, warns = compare_runs("greedy_on slots3_vs_slots1", {k: r["token_ids"] for k, r in s1.items()},
-                                             {k: r["token_ids"] for k, r in s3.items()}, fail_before=EARLY_BUG)
+                                             {k: r["token_ids"] for k, r in s3.items()}, fail_before=EARLY_BUG,
+                                             prompt_tokens=prompt_tokens)
         inj, inj_fails = compare_injections("greedy_on slots3_vs_slots1", s1, s3)
         if not any(r["calc_fires"] for r in s1.values()):
             warns.append("greedy_on: the calculator never fired (injection parity untested)")
@@ -391,7 +404,8 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         s1 = backend_run(ev.HFRowBackend, "off", jobs, 1, args.sample_max_new_tokens, budgets, "sampled_slots1")
         s3 = backend_run(ev.HFRowBackend, "off", jobs, 3, args.sample_max_new_tokens, budgets, "sampled_slots3")
         summary, fails, warns = compare_runs("sampled slots3_vs_slots1", {k: r["token_ids"] for k, r in s1.items()},
-                                             {k: r["token_ids"] for k, r in s3.items()}, fail_before=EARLY_BUG)
+                                             {k: r["token_ids"] for k, r in s3.items()}, fail_before=EARLY_BUG,
+                                             prompt_tokens=prompt_tokens)
         return {"slots3_vs_slots1": summary, "budgets": budgets,
                 "sampling": {"temperature": DEFAULT_TEMPERATURE, "top_p": DEFAULT_TOP_P, "top_k": DEFAULT_TOP_K,
                              "seed": 0}}, fails, warns

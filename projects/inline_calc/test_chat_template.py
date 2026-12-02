@@ -82,7 +82,8 @@ class TestChatTemplate(unittest.TestCase):
         cls.template = _template_text()
         if cls.template is None:
             raise unittest.SkipTest(f"could not download {TEMPLATE_URL}")
-        cls.jinja = _jinja_renderer(cls.template)
+        r = _jinja_renderer(cls.template)
+        cls.jinja = staticmethod(r) if r is not None else None  # plain function, not bound as a method
         cls.renderers = [("port", graft_common.render_mimo_chat)]
         if cls.jinja is not None:
             cls.renderers.insert(0, ("jinja2", cls.jinja))

@@ -1,7 +1,10 @@
-"""CPU check of the continuous-batching model backend on a tiny random qwen3_5 model (Gated DeltaNet + full
-attention, fp32): per-job tokens are identical whether a job decodes alone or shares a batch where rows are
-evicted, prefilled into freed slots and merged (left padding, cache trim). Needs torch and transformers (the image);
-skipped elsewhere.
+"""Check of the continuous-batching model backend on a tiny random qwen3_5 model (Gated DeltaNet + full attention,
+fp32): per-job tokens are identical whether a job decodes alone or shares a batch where rows are evicted, prefilled
+into freed slots and merged (left padding, cache trim), with the calculator off and on; and each admitted row's
+prefill (logits, linear-attention states, keys/values) is bitwise the batch-1 prefill, whatever its batch-mates' prompt
+lengths. Runs on the GPU when there is one (the image installs CUDA-only causal_conv1d / FLA kernels that the model
+then calls), on the CPU otherwise; skipped when torch/transformers are missing, or when CUDA-only kernels are
+installed without a GPU.
 
 Run with (from projects/inline_calc):
     python3 test_continuous_batching_torch.py
@@ -14,6 +17,9 @@ import unittest
 from typing import Any, Dict, List, Sequence
 
 HAVE_TORCH = all(importlib.util.find_spec(m) is not None for m in ("torch", "transformers"))
+CUDA_ONLY_KERNELS = ("causal_conv1d", "fla")  # transformers prefers these over its torch path; they need CUDA tensors
+SKIP_REASON = "needs torch and transformers (run in the Halo image)"
+DEVICE = None
 if HAVE_TORCH:
     import torch
     from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
@@ -21,7 +27,20 @@ if HAVE_TORCH:
     import continuous_batching as cb
     import eval_inline_calc as ev
 
+    if torch.cuda.is_available():
+        DEVICE = torch.device("cuda")
+        # fp32 without TF32, so batched and batch-1 forwards agree to float rounding and sampled tokens match exactly.
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    else:
+        installed = [m for m in CUDA_ONLY_KERNELS if importlib.util.find_spec(m) is not None]
+        if installed:
+            SKIP_REASON = f"CUDA-only kernels installed ({', '.join(installed)}) but no GPU"
+        else:
+            DEVICE = torch.device("cpu")
+
 EOS = 1
+CALC_ALPHABET = "0123456789+*= "  # with the calculator on, sampling is restricted to these (and EOS) so it fires
 
 
 class CharTokenizer:
@@ -63,10 +82,21 @@ def tiny_model():
         hidden = out.hidden_states[-1].reshape(-1, 64)
         target = out.logits.reshape(-1, 128).max(-1).values.mean() * 0.9
         model.lm_head.weight[EOS] = torch.linalg.lstsq(hidden, torch.full((hidden.shape[0], 1), target)).solution[:, 0]
-    return model
+    return model.to(DEVICE)
 
 
-@unittest.skipUnless(HAVE_TORCH, "needs torch and transformers (run in the Halo image)")
+if HAVE_TORCH:
+
+    class CalcAlphabetBackend(ev.HFRowBackend):
+        """Samples only from CALC_ALPHABET and EOS, so the random model writes `12+7=` and the calculator fires."""
+
+        def _sample(self, logits: "torch.Tensor", gens: Sequence["torch.Generator"]) -> List[int]:
+            allowed = torch.full_like(logits, float("-inf"))
+            allowed[:, [EOS] + [ord(c) for c in CALC_ALPHABET]] = 0.0
+            return super()._sample(logits + allowed, gens)
+
+
+@unittest.skipUnless(DEVICE is not None, SKIP_REASON)
 class TestHFRowBackend(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -74,15 +104,23 @@ class TestHFRowBackend(unittest.TestCase):
         cls.tok = CharTokenizer()
         # Prompts of different lengths, so rows carry different left padding.
         cls.jobs = [cb.Job(i, "q" * (3 + 7 * (i % 4)) + str(i), cb.sample_seed(0, i)) for i in range(9)]
+        # Clearly different prompt lengths (5 to ~160 tokens), admitted together.
+        cls.mixed_jobs = [cb.Job(f"m{i}", "x" * n + str(i), cb.sample_seed(1, i))
+                          for i, n in enumerate((1, 150, 40, 90, 8))]
 
-    def _run(self, slots: int, refill_min: int = 1, max_new_tokens: int = 40) -> Dict[Any, Dict[str, Any]]:
-        backend = ev.HFRowBackend(self.model, self.tok, calc="off", eq_ids=set(), gate=None, temperature=0.6,
-                                  top_p=0.95, top_k=20, device=torch.device("cpu"))
+    def _backend(self, calc: str = "off") -> "ev.HFRowBackend":
+        cls = CalcAlphabetBackend if calc == "on" else ev.HFRowBackend
+        return cls(self.model, self.tok, calc=calc, eq_ids={ord("=")} if calc == "on" else set(), gate=None,
+                   temperature=0.6, top_p=0.95, top_k=20, device=DEVICE)
+
+    def _run(self, slots: int, refill_min: int = 1, max_new_tokens: int = 40, jobs=None,
+             calc: str = "off") -> Dict[Any, Dict[str, Any]]:
+        backend = self._backend(calc)
         out: Dict[Any, Dict[str, Any]] = {}
         with torch.no_grad():
-            cb.run_continuous(self.jobs, backend, slots=slots, eos_ids=[EOS], max_new_tokens=max_new_tokens,
-                              on_result=lambda j, r: out.__setitem__(j.key, r), refill_min=refill_min,
-                              log=lambda s: None)
+            cb.run_continuous(self.jobs if jobs is None else jobs, backend, slots=slots, eos_ids=[EOS],
+                              max_new_tokens=max_new_tokens, on_result=lambda j, r: out.__setitem__(j.key, r),
+                              refill_min=refill_min, log=lambda s: None)
         return out
 
     def test_batched_rows_match_decoding_alone(self) -> None:
@@ -93,24 +131,63 @@ class TestHFRowBackend(unittest.TestCase):
         for slots, refill_min in ((3, 1), (4, 2), (9, 1)):
             self.assertEqual(self._run(slots, refill_min), alone, f"slots={slots} refill_min={refill_min}")
 
+    def test_mixed_prompt_lengths_admitted_together_match_alone(self) -> None:
+        """Short and long prompts admitted in one batch (and refilled into freed slots) give each job exactly its
+        batch-1 tokens, with the calculator off and on."""
+        for calc in ("off", "on"):
+            alone = self._run(slots=1, jobs=self.mixed_jobs, calc=calc)
+            if calc == "on":
+                self.assertGreater(sum(r["calc_fires"] for r in alone.values()), 0, "the calculator should fire")
+            for slots, refill_min in ((5, 5), (3, 1), (2, 2)):
+                self.assertEqual(self._run(slots, refill_min, jobs=self.mixed_jobs, calc=calc), alone,
+                                 f"calc={calc} slots={slots} refill_min={refill_min}")
+
+    def test_admitted_rows_are_bitwise_their_batch1_prefill(self) -> None:
+        """Each row of a mixed-length admit has exactly the first-token logits, linear-attention states and (unpadded)
+        keys/values of its own batch-1 prefill: no batch-mate or padding enters its prefill."""
+
+        def admit(jobs):
+            backend = self._backend()
+            seen: List[torch.Tensor] = []
+            choose = backend._choose
+            backend._choose = lambda logits, *a: (seen.append(logits.clone()), choose(logits, *a))[1]
+            with torch.no_grad():
+                backend.admit(jobs)
+            return backend, seen[0]
+
+        def states(backend, row: int) -> List[torch.Tensor]:
+            out: List[torch.Tensor] = []
+            n = int(backend.mask[row].sum())
+            ev._map_cache_states(backend.cache, lambda name, t: (out.append(
+                t[row, ..., -n:, :] if ev._is_seq_state(name) else t[row]), t)[1])
+            return out
+
+        batched, logits = admit(self.mixed_jobs)
+        for row, job in enumerate(self.mixed_jobs):
+            single, single_logits = admit([job])
+            self.assertTrue(torch.equal(logits[row], single_logits[0]), f"logits of {job.key}")
+            for a, b in zip(states(batched, row), states(single, 0), strict=True):
+                self.assertTrue(torch.equal(a, b), f"cache state of {job.key}")
+            pad = batched.mask.shape[1] - single.mask.shape[1]
+            self.assertFalse(bool(batched.mask[row, :pad].any()))
+
     def test_cache_alone_matches_full_recompute(self) -> None:
         """Decoding with the cache gives the tokens a cache-free forward over the whole sequence would."""
         job = self.jobs[2]
         rec = self._run_one(job)
-        gen = torch.Generator().manual_seed(job.seed)
-        backend = ev.HFRowBackend(self.model, self.tok, calc="off", eq_ids=set(), gate=None, temperature=0.6,
-                                  top_p=0.95, top_k=20, device=torch.device("cpu"))
+        gen = torch.Generator(device=DEVICE).manual_seed(job.seed)
+        backend = self._backend()
         ids = self.tok.encode(self.tok.apply_chat_template([{"content": job.prompt}]))
         generated: List[int] = []
         with torch.no_grad():
             for _ in range(rec["gen_tokens"] + (1 if rec["finished"] else 0)):
-                logits = self.model(input_ids=torch.tensor([ids + generated]), use_cache=False).logits[:, -1, :]
+                input_ids = torch.tensor([ids + generated], device=DEVICE)
+                logits = self.model(input_ids=input_ids, use_cache=False).logits[:, -1, :]
                 generated += backend._sample(logits.float(), [gen])
         self.assertEqual(self.tok.decode(generated), rec["text"])
 
     def _run_one(self, job) -> Dict[str, Any]:
-        backend = ev.HFRowBackend(self.model, self.tok, calc="off", eq_ids=set(), gate=None, temperature=0.6,
-                                  top_p=0.95, top_k=20, device=torch.device("cpu"))
+        backend = self._backend()
         out: Dict[str, Any] = {}
         with torch.no_grad():
             cb.run_continuous([job], backend, slots=1, eos_ids=[EOS], max_new_tokens=40,
@@ -118,8 +195,7 @@ class TestHFRowBackend(unittest.TestCase):
         return out
 
     def test_eviction_trims_padding_and_keeps_states_batch_major(self) -> None:
-        backend = ev.HFRowBackend(self.model, self.tok, calc="off", eq_ids=set(), gate=None, temperature=0.6,
-                                  top_p=0.95, top_k=20, device=torch.device("cpu"))
+        backend = self._backend()
         with torch.no_grad():
             backend.admit(self.jobs[:2])  # short and long prompt
             backend.step()

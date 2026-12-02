@@ -132,7 +132,9 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
 - `--limit N` keeps N problems per tier for a smoke run.
 - Generation uses continuous batching (`continuous_batching.py`): up to `--batch-size` sequences decode together;
   a sequence leaves the batch the step it ends (EOS or budget), its row is scored and saved at once, and queued
-  problems are prefilled into the freed slots (once a quarter of the slots are free). Problems run seed by seed,
+  problems are prefilled into the freed slots (once a quarter of the slots are free), each one alone and unpadded,
+  then merged into the running cache (only attention keys/values are left-padded, as masked columns; the
+  linear-attention states never see a pad token). Problems run seed by seed,
   longest-expected tier first (assembly, trig3d, stackup), then longer prompts, so the tail of a run is short.
   Each sequence samples from its own generator seeded by (seed, problem id[, generation]), so its output does not
   depend on which problems share its batch, except through bf16 numerics of the batched forward pass. Results are

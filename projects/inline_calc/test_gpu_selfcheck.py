@@ -100,6 +100,15 @@ class TestDivergence(unittest.TestCase):
         _, fails, _ = gs.compare_runs("x", {"a": [1]}, {"a": [1], "b": [2]}, fail_before=64)
         self.assertEqual(len(fails), 1)
 
+    def test_prompt_lengths_are_recorded_and_named(self) -> None:
+        a = {"short": list(range(50)), "long": list(range(50))}
+        b = {"short": [0, 1, 99], "long": list(range(50))}
+        summary, fails, _ = gs.compare_runs("x", a, b, fail_before=64, prompt_tokens={"short": 146, "long": 546})
+        self.assertEqual(summary["per_problem"]["short"]["prompt_tokens"], 146)
+        self.assertEqual(summary["per_problem"]["long"]["prompt_tokens"], 546)
+        self.assertEqual(len(fails), 1)
+        self.assertIn("short (prompt 146 tokens) diverges at token 2", fails[0])
+
     def test_injection_parity_before_divergence(self) -> None:
         base = {"token_ids": list(range(100)), "calc_fires": 2, "injected_token_spans": [[10, 13], [80, 84]],
                 "injected_text": [" 4", " 7.5"]}

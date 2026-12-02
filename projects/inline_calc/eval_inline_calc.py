@@ -53,7 +53,6 @@ from graft_common import (
 )
 
 THINK_CLOSE = "</think>"
-_UNPAIRED = object()  # `_zip_states`: no second cache to pair with
 
 
 # =============================================================================
@@ -259,38 +258,36 @@ def _cache_layers(cache: Any) -> List[Any]:
     return list(layers)
 
 
-def _zip_states(name: str, a: Any, b: Any, fn: Callable[..., torch.Tensor]) -> Any:
-    """`a` with each tensor `t` replaced by `fn(name, t)`, or by `fn(name, t, u)` with `b`'s matching tensor `u`
-    (`b` is `_UNPAIRED` for the first form), through the lists, tuples and dicts a layer may keep its states in."""
-    paired = b is not _UNPAIRED
-    if paired and (a is None) != (b is None):
-        raise RuntimeError(f"cache state `{name}` is set in only one of the merged batches")
+def _zip_states(name: str, a: Any, others: Sequence[Any], fn: Callable[..., torch.Tensor]) -> Any:
+    """`a` with each tensor `t` replaced by `fn(name, t, *us)`, `us` being the matching tensors of `others` (none
+    for a plain map), through the lists, tuples and dicts a layer may keep its states in."""
+    if any((a is None) != (b is None) for b in others):
+        raise RuntimeError(f"cache state `{name}` is set in only some of the merged caches")
     if isinstance(a, torch.Tensor):
-        return fn(name, a, b) if paired else fn(name, a)
+        return fn(name, a, *others)
     if isinstance(a, (list, tuple)):
-        if paired and len(a) != len(b):
-            raise RuntimeError(f"cache state `{name}` has {len(a)} entries in one batch and {len(b)} in the other")
-        out = [_zip_states(name, x, b[i] if paired else _UNPAIRED, fn) for i, x in enumerate(a)]
+        if any(len(b) != len(a) for b in others):
+            raise RuntimeError(f"cache state `{name}` has a different number of entries in the merged caches")
+        out = [_zip_states(name, x, [b[i] for b in others], fn) for i, x in enumerate(a)]
         return out if isinstance(a, list) else tuple(out)
     if isinstance(a, dict):
-        return {k: _zip_states(name, x, b[k] if paired else _UNPAIRED, fn) for k, x in a.items()}
+        return {k: _zip_states(name, x, [b[k] for b in others], fn) for k, x in a.items()}
     return a
 
 
-def _map_cache_states(cache: Any, fn: Callable[..., torch.Tensor], other: Any = None) -> None:
-    """Replace every state tensor of every cache layer in place by `fn(attribute, t)`, or by `fn(attribute, t, u)`
-    pairing it with `other`'s tensor at the same layer and attribute.
+def _map_cache_states(cache: Any, fn: Callable[..., torch.Tensor], others: Sequence[Any] = ()) -> None:
+    """Replace every state tensor of every cache layer in place by `fn(attribute, t, *us)`, pairing it with each of
+    `others`' tensors `us` at the same layer and attribute (none for a plain map).
 
     Full-attention layers hold `keys`/`values` [batch, heads, seq, head_dim]; Gated DeltaNet layers hold fixed-size
     conv and recurrent states [batch, ...]. Every state is batch-major."""
     layers = _cache_layers(cache)
-    other_layers = None if other is None else _cache_layers(other)
-    if other_layers is not None and len(other_layers) != len(layers):
-        raise RuntimeError(f"caches with {len(layers)} and {len(other_layers)} layers cannot be merged")
+    other_layers = [_cache_layers(o) for o in others]
+    if any(len(ol) != len(layers) for ol in other_layers):
+        raise RuntimeError(f"caches with different numbers of layers ({len(layers)} here) cannot be merged")
     for i, layer in enumerate(layers):
         for name, value in list(vars(layer).items()):
-            paired = _UNPAIRED if other_layers is None else getattr(other_layers[i], name)
-            setattr(layer, name, _zip_states(name, value, paired, fn))
+            setattr(layer, name, _zip_states(name, value, [getattr(ol[i], name) for ol in other_layers], fn))
 
 
 def _is_seq_state(name: str) -> bool:
@@ -300,12 +297,14 @@ def _is_seq_state(name: str) -> bool:
 class HFRowBackend:
     """Continuous-batching rows over a Hugging Face model with its KV + linear-attention cache.
 
-    Rows are left-padded: `mask` [rows, cache_len] marks real tokens, positions count them, and new rows are prefilled
-    in their own cache and then concatenated (attention keys/values left-padded to a common length; the fixed-size
-    Gated DeltaNet states need no padding, and left padding never enters them since the prefill zeroes padded
-    inputs). Eviction selects rows in every state and trims padding columns no remaining row needs. Each row samples
-    from its own torch.Generator seeded with `Job.seed`, so its tokens do not depend on its batch-mates except
-    through bf16 numerics of the batched forward.
+    Each new row is prefilled alone (batch 1, no padding, like a batch-1 `generate`), then its cache
+    is concatenated to the running rows: attention keys/values are left-padded with zeros to a common length and
+    `mask` [rows, cache_len] marks the real tokens; the fixed-size Gated DeltaNet conv and recurrent states are taken
+    as the single-row prefill left them. A pad token is thus never fed through the model: the linear-attention states
+    only ever see a row's own tokens, and only the full-attention layers see padding, as masked key columns. Decode
+    steps are batched; positions count each row's real tokens. Eviction selects rows in every state and trims padding
+    columns no remaining row needs. Each row samples from its own torch.Generator seeded with `Job.seed`, so its tokens
+    do not depend on its batch-mates except through bf16 numerics of the batched decode forward.
     """
 
     def __init__(
@@ -355,22 +354,24 @@ class HFRowBackend:
             self._hook = None
 
     def admit(self, jobs: Sequence[Job]) -> List[int]:
-        rendered = [render_generation_prompt(self.tok, j.prompt) for j in jobs]
-        enc = self.tok(rendered, return_tensors="pt", padding=True, add_special_tokens=False)
-        input_ids = enc["input_ids"].to(self.device)
-        mask = enc["attention_mask"].to(self.device)
-        positions = (mask.cumsum(-1) - 1).clamp_min(0)
-        out = self.model(input_ids=input_ids, attention_mask=mask, position_ids=positions, use_cache=True,
-                         logits_to_keep=1)
-        new_cache = _output_cache(out)
+        caches, masks, logits, hidden = [], [], [], []
+        for job in jobs:  # one unpadded prefill per row: no pad token enters any state
+            cache, mask, last_logits = self._prefill(job)
+            caches.append(cache)
+            masks.append(mask)
+            logits.append(last_logits)
+            if self.gate is not None:
+                hidden.append(self.hidden["last"])
+        if self.gate is not None:
+            self.hidden["last"] = torch.cat(hidden)
         ids: List[List[int]] = [[] for _ in jobs]
         injectors = [CalcInjector(self.tok, self.calc, self.eq_ids) for _ in jobs]
         gens = [torch.Generator(device=self.device).manual_seed(j.seed) for j in jobs]
-        tokens = self._choose(out.logits[:, -1, :], ids, injectors, gens)
-        if self.cache is None:
-            self.cache, self.mask = new_cache, mask
-        else:
-            self._merge(new_cache, mask)
+        tokens = self._choose(torch.cat(logits), ids, injectors, gens)
+        if self.cache is not None:
+            caches.insert(0, self.cache)
+            masks.insert(0, self.mask)
+        self.cache, self.mask = self._concat_rows(caches, masks)
         self.ids += ids
         self.injectors += injectors
         self.generators += gens
@@ -418,22 +419,36 @@ class HFRowBackend:
         length = 0 if self.mask is None else self.mask.shape[1]
         return f"cache_len {length} calc_fires {fires}"
 
-    def _merge(self, new_cache: Any, new_mask: torch.Tensor) -> None:
-        """Append `new_cache`'s rows to the running cache, left-padding the shorter keys/values (and mask)."""
-        old_len, new_len = self.mask.shape[1], new_mask.shape[1]
-        length = max(old_len, new_len)
+    def _prefill(self, job: Job) -> Tuple[Any, torch.Tensor, torch.Tensor]:
+        """Prefill `job` alone: its cache, its all-ones mask [1, prompt_len] and its last-position logits [1, vocab]
+        (and, with a gate, its last hidden state in `self.hidden`)."""
+        enc = self.tok([render_generation_prompt(self.tok, job.prompt)], return_tensors="pt", padding=False,
+                       add_special_tokens=False)
+        input_ids = enc["input_ids"].to(self.device)
+        mask = torch.ones_like(input_ids)
+        positions = torch.arange(input_ids.shape[1], device=self.device).unsqueeze(0)
+        out = self.model(input_ids=input_ids, attention_mask=mask, position_ids=positions, use_cache=True,
+                         logits_to_keep=1)
+        return _output_cache(out), mask, out.logits[:, -1, :]
 
-        def concat(name: str, old: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _concat_rows(caches: Sequence[Any], masks: Sequence[torch.Tensor]) -> Tuple[Any, torch.Tensor]:
+        """The rows of all `caches` in order, in one cache (the first one's objects): keys/values left-padded with
+        zeros to the longest, fixed-size linear-attention states concatenated as they are; and the matching mask."""
+        length = max(m.shape[1] for m in masks)
+
+        def concat(name: str, *parts: torch.Tensor) -> torch.Tensor:
             if _is_seq_state(name):
-                old = F.pad(old, (0, 0, length - old.shape[-2], 0))
-                new = F.pad(new, (0, 0, length - new.shape[-2], 0))
-            elif old.shape[1:] != new.shape[1:]:
-                raise RuntimeError(f"fixed-size cache state `{name}` differs between batches: {tuple(old.shape)} vs "
-                                   f"{tuple(new.shape)}; the cache layout is not the one the row merge is written for.")
-            return torch.cat([old, new], dim=0)
+                parts = tuple(F.pad(t, (0, 0, length - t.shape[-2], 0)) for t in parts)
+            elif any(t.shape[1:] != parts[0].shape[1:] for t in parts):
+                raise RuntimeError(f"fixed-size cache state `{name}` differs between caches: "
+                                   f"{[tuple(t.shape) for t in parts]}; the cache layout is not the one the row "
+                                   f"merge is written for.")
+            return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
-        _map_cache_states(self.cache, concat, other=new_cache)
-        self.mask = torch.cat([F.pad(self.mask, (length - old_len, 0)), F.pad(new_mask, (length - new_len, 0))])
+        if len(caches) > 1:
+            _map_cache_states(caches[0], concat, others=caches[1:])
+        return caches[0], torch.cat([F.pad(m, (length - m.shape[1], 0)) for m in masks])
 
     def _verify_cache_length(self) -> None:
         """Every attention keys/values state spans exactly the mask's columns, and states are batch-major."""
