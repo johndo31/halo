@@ -702,9 +702,16 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if stage == "ood":
         return ood(["base", p["model_tag"]] if p.get("ood_base") else [p["model_tag"]])
     if stage == "eval":
-        steps = [_eval_step("base", ["off", "on"], **full)]
-        if p["model_tag"] != "base":
-            steps.append(_eval_step(p["model_tag"], ["off", "on"], **full))
+        # One step per (model, seed): a later run with more base seeds adds steps and skips the finished ones,
+        # instead of changing (and invalidating) a multi-seed arm. The trained model runs first: it is cheap.
+        def per_seed(tag: str, n: int) -> List[Dict[str, Any]]:
+            return [_eval_step(tag, ["off", "on"], [s], full["limit"], full["max_new_tokens"], full["bench_sha"],
+                               prefix=f"final_s{s}_") for s in range(n)]
+        n_base = int(p.get("eval_base_seeds") or 3)
+        if not 1 <= n_base <= 3:
+            raise SystemExit("--eval-base-seeds must be 1, 2 or 3")
+        steps = per_seed(p["model_tag"], 3) if p["model_tag"] != "base" else []
+        steps += per_seed("base", n_base)
         if p.get("eval_ood"):  # the OOD sets after the main eval, for base and the model
             steps += ood(["base", p["model_tag"]])
         return steps
@@ -1023,6 +1030,7 @@ def _make_args(
     ood_per_tier: int = 15,  # ood (and eval with --eval-ood): rephrased problems per tier
     ood_gsm8k_n: int = 100,  # ood (and eval with --eval-ood): GSM8K problems
     eval_ood: bool = False,  # eval only: append the ood steps for base and --model-tag
+    eval_base_seeds: int = 3,  # eval only: seeds for the base model (1-3); more can be added later
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -1040,6 +1048,7 @@ def _make_args(
         "ood_per_tier": ood_per_tier,
         "ood_gsm8k_n": ood_gsm8k_n,
         "eval_ood": eval_ood,
+        "eval_base_seeds": eval_base_seeds,
     }
     opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
             "hold_min": hold_min}
@@ -1070,12 +1079,14 @@ def main(
     ood_per_tier: int = 15,
     ood_gsm8k_n: int = 100,
     eval_ood: bool = False,
+    eval_base_seeds: int = 3,
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
                               stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps,
-                              quick_per_tier, ood_base, ood_per_tier, ood_gsm8k_n, eval_ood)
+                              quick_per_tier, ood_base, ood_per_tier, ood_gsm8k_n, eval_ood,
+                              eval_base_seeds)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)
