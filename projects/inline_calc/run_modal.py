@@ -29,6 +29,7 @@ Run from the repository root (README.md: resuming, monitoring), with the Python 
     python projects/inline_calc/run_modal.py launch --stage smoke                  # base model, 2 problems/tier
     python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
     python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3
+    python projects/inline_calc/run_modal.py launch --stage sft-trial              # 50-step SFT + merge + mini eval
     python projects/inline_calc/run_modal.py launch --stage sft
     python projects/inline_calc/run_modal.py launch --stage grpo --round-idx 1
     python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1
@@ -62,6 +63,7 @@ LOCAL_REPO_DIR = LOCAL_PROJECT_DIR.parent.parent
 sys.path.insert(0, str(LOCAL_PROJECT_DIR))
 
 from run_state import (  # noqa: E402
+    ConfigMismatchError,
     begin_stage,
     clear_stage,
     config_fingerprint,
@@ -69,6 +71,7 @@ from run_state import (  # noqa: E402
     resolve_adapter_dir as _resolve_adapter_dir,
     run_watched,
     stage_status,
+    summarize_training_dir,
 )
 
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
@@ -81,6 +84,7 @@ CKPT = f"{ROOT}/checkpoints"
 EVALS = f"{ROOT}/evals"
 CONFIGS = f"{ROOT}/configs"
 MARKERS = f"{ROOT}/markers"
+SFT_DATA = f"{DATA}/sft_train.jsonl"  # written by the `data` stage
 HF_SECRET_NAME = "huggingface-secret"  # Modal secret holding HF_TOKEN; never hardcode a token here
 # One GPU type for every GPU stage; override for a speed comparison. RTX PRO 6000 is the default: on the same 15 smoke
 # problems it generated ~180 tok/s vs ~133 tok/s on a B200, at $3.39/h vs $7.49/h.
@@ -102,6 +106,7 @@ TIMEOUT_MIN: Dict[str, int] = {
     "calib": 150,  # base model, both arms, N problems per tier, no practical token cap
     "eval": 360,  # one model, both calculator arms, 3 seeds x 150 problems at up to 16k tokens
     "sft": 240,  # SFT + merge
+    "sft-trial": 90,  # --trial-steps (50) SFT steps + merge + both arms on 2 problems/tier at 8k tokens
     "rollouts": 360,  # 450 prompts x 8 generations at up to 8k tokens
     "grpo": 240,  # offline GRPO + merge
     "publish": 90,
@@ -224,7 +229,7 @@ def _render_config(src_name: str, dst: str, dataset: str) -> str:
 
 
 def _model_dir(tag: str) -> str:
-    """`base` -> the hub model; `sft` / `grpo-r<N>` -> the merged checkpoint on the volume."""
+    """`base` -> the hub model; `sft` / `sft-trial` / `grpo-r<N>` -> the merged checkpoint on the volume."""
     if tag == "base":
         return BASE_MODEL
     return f"{CKPT}/{tag}-merged"
@@ -249,9 +254,9 @@ def _wipe(*paths: str) -> None:
 
 def _train_and_merge(
     key: str, cfg: Dict[str, Any], fp: str, train_cmd: List[str], lora: str, merged: str, opts: Dict[str, Any]
-) -> None:
+) -> str:
     """Train with `--resume_from_checkpoint=true` (newest complete checkpoint, else fresh), then merge. Training is
-    skipped when its own marker says it finished with this config."""
+    skipped when its own marker says it finished with this config. Returns the adapter dir that was merged."""
     sub = f"{key}.train"
     if stage_status(Path(MARKERS), sub, fp) != "done":
         begin_stage(Path(MARKERS), sub, fp, cfg)
@@ -267,6 +272,18 @@ def _train_and_merge(
     adapter_dir = _resolve_adapter_dir(lora)
     _run(["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir", adapter_dir, "--output_dir", merged],
          opts, progress_paths=(merged,))
+    return adapter_dir
+
+
+def _require_done(key: str, cfg: Dict[str, Any], what: str) -> None:
+    """Raise unless step `key` finished with `cfg` (a step that is running, failed or never ran does not count)."""
+    try:
+        done = stage_status(Path(MARKERS), key, config_fingerprint(cfg)) == "done"
+    except ConfigMismatchError as e:
+        raise RuntimeError(f"{what}: step {key!r} finished with another config ({e})") from None
+    if not done:
+        raise RuntimeError(f"{what}: step {key!r} has not finished (no DONE marker for this config); run "
+                           f"`--stage {key}` first and wait for it to complete.")
 
 
 def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_repo: Optional[str] = None) -> None:
@@ -318,19 +335,14 @@ def _batch_size(opts: Dict[str, Any]) -> int:
     return int(opts.get("batch_size") or 0) or BATCH_SIZE.get(GPU, DEFAULT_BATCH_SIZE)
 
 
-@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["eval"] * 60)
-def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> None:
-    """Score one model under one or more calculator arms in one container (one model load per arm, one image start).
+def _eval_arm(arm: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Run one calculator arm (skipped when its marker says done) and return its summary JSON, if one exists.
 
-    Each arm appends per-problem rows to its JSONL as batches finish and resumes from it on a rerun.
-    """
-    _ensure_dirs()
-    for arm in arms:
-        key, cfg = arm["key"], arm["cfg"]
-        fp = _begin(key, cfg, force)
-        if fp is None:
-            continue
-        stem = f"{EVALS}/{arm['stem']}"
+    The arm appends per-problem rows to its JSONL as they finish and resumes from it on a rerun."""
+    key, cfg = arm["key"], arm["cfg"]
+    stem = f"{EVALS}/{arm['stem']}"
+    fp = _begin(key, cfg, force)
+    if fp is not None:
         cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", _model_dir(cfg["model_tag"]),
                "--calc", cfg["calc"], "--seeds", *[str(s) for s in cfg["seeds"]],
                "--max-new-tokens", str(cfg["max_new_tokens"]),
@@ -344,6 +356,16 @@ def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> 
             cmd.append("--restart")
         _run(cmd, opts, progress_paths=(f"{stem}.jsonl",))
         _finish(key, cfg, fp, accuracy=json.loads(Path(f"{stem}.json").read_text()).get("accuracy"))
+    return json.loads(Path(f"{stem}.json").read_text()) if Path(f"{stem}.json").exists() else None
+
+
+@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["eval"] * 60)
+def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> None:
+    """Score one model under one or more calculator arms in one container (one model load per arm, one image
+    start)."""
+    _ensure_dirs()
+    for arm in arms:
+        _eval_arm(arm, force, opts)
 
 
 @app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["sft"] * 60)
@@ -360,6 +382,48 @@ def train_sft(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) 
     sft_cfg = _render_config("sft_mimo_9b.yaml", f"{CONFIGS}/sft.yaml", f"{DATA}/sft_train.jsonl")
     _train_and_merge(key, cfg, fp, ["python", "scripts/training/sft.py", sft_cfg], lora, merged, opts)
     _finish(key, cfg, fp)
+
+
+_TRIAL_EVAL_FIELDS = ("n", "accuracy", "finished_rate", "hit_limit_rate", "mean_gen_tokens", "mean_think_tokens",
+                      "tokens_per_correct", "injected_token_fraction", "calc_fires", "calc_fires_per_problem",
+                      "calc_suppressed_repeats")
+
+
+@app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["sft-trial"] * 60)
+def train_sft_trial(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """Short SFT on the same config (`max_steps` and `save_steps` overridden) into its own `sft-trial-*` dirs and
+    markers, merge through the same path as `sft`, then a mini eval of the merged model (both calculator arms).
+    Exercises checkpoint save/resume and the merge before the full run; it never touches the `sft` outputs. The
+    DONE marker records the steps reached, the checkpoints left, the train loss and the eval summary."""
+    _ensure_dirs()
+    _require_done("data", cfg["data"], "sft-trial needs the SFT rows of the data stage")
+    if not Path(SFT_DATA).is_file():
+        raise RuntimeError(f"sft-trial: {SFT_DATA} is missing although the data stage is marked done; rerun "
+                           f"`--stage data --force`.")
+    lora, merged = f"{CKPT}/sft-trial-lora", _model_dir("sft-trial")
+    arms = cfg["eval_arms"]
+    if force:
+        for k in (f"{key}.train", *[a["key"] for a in arms]):
+            clear_stage(Path(MARKERS), k)
+        _wipe(lora, merged)
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    trial_cfg = _render_config("sft_mimo_9b.yaml", f"{CONFIGS}/sft_trial.yaml", SFT_DATA)
+    cmd = ["python", "scripts/training/sft.py", trial_cfg, f"--max_steps={cfg['max_steps']}",
+           f"--save_steps={cfg['save_steps']}"]
+    adapter_dir = _train_and_merge(key, cfg, fp, cmd, lora, merged, opts)
+    train = {**summarize_training_dir(lora), "merged_adapter": Path(adapter_dir).name,
+             "max_steps_requested": cfg["max_steps"]}
+    print(f"[sft-trial] training: {json.dumps(train)}", flush=True)
+    evals: Dict[str, Any] = {}
+    for arm in arms:
+        res = _eval_arm(arm, force, opts) or {}
+        per_seed = (res.get("per_seed") or [{}])[0]
+        evals[arm["cfg"]["calc"]] = {"complete": res.get("complete"),
+                                     **{k: per_seed.get(k) for k in _TRIAL_EVAL_FIELDS}}
+    print(f"[sft-trial] eval: {json.dumps(evals)}", flush=True)
+    _finish(key, cfg, fp, train=train, eval=evals)
 
 
 @app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["rollouts"] * 60)
@@ -568,6 +632,19 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         return data
     if stage == "sft":
         return sft
+    if stage == "sft-trial":
+        n = int(p["trial_steps"])
+        if n < 2:
+            raise SystemExit("--trial-steps must be >= 2")
+        # Two or more saves inside the trial (every 20 steps at the default 50), so save, rotation (save_total_limit)
+        # and resume are exercised; whether step `n` itself is saved at train end shows in the DONE marker.
+        save_steps = min(20, n // 2)
+        arms = _eval_step("sft-trial", ["off", "on"], [0], 2, 8192, p["bench_sha"], prefix="sfttrial_",
+                          kind="sft-trial-eval")["arms"]
+        cfg = {"data": data_cfg, "yaml_sha": p["sft_yaml_sha"], "max_steps": n, "save_steps": save_steps,
+               "eval_arms": arms}
+        return [{"fn": "train_sft_trial", "kind": "sft-trial", "key": "sft-trial", "cfg": cfg, "arms": arms,
+                 "requires": [{"key": "data", "cfg": data_cfg}]}]
     if stage == "grpo":
         return grpo(int(p["round_idx"]))
     if stage == "eval":
@@ -591,6 +668,7 @@ STEP_FUNCTIONS = {
     "upload_file": upload_file,
     "eval_arms": eval_arms,
     "train_sft": train_sft,
+    "train_sft_trial": train_sft_trial,
     "grpo_rollouts": grpo_rollouts,
     "grpo_train": grpo_train,
     "publish": publish,
@@ -787,6 +865,8 @@ def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[st
             if not force and not step.get("always_start") and _is_done(step["key"], step["cfg"]):
                 print(f"[skip] {step['key']}: done", flush=True)
                 continue
+            for req in step.get("requires", ()):  # checked here too, so no GPU container starts for nothing
+                _require_done(req["key"], req["cfg"], f"{step['key']} needs a finished {req['key']} step")
             print(f"[run] {step['key']} (timeout {timeout_min} min)", flush=True)
             _run_step(fn, (step["key"], step["cfg"], force, opts), keeper)
         print(f"[stage {stage}] complete", flush=True)
@@ -879,6 +959,7 @@ def _make_args(
     timeout_min: int = 0,
     batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
     hold_min: float = 0.0,  # gpucheck only: keep the GPU call alive N minutes after the checks (cancel test)
+    trial_steps: int = 50,  # sft-trial only: optimizer steps of the trial SFT run
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -890,6 +971,7 @@ def _make_args(
         "smoke_per_tier": smoke_per_tier,
         "calib_per_tier": calib_per_tier,
         "hold_min": hold_min,
+        "trial_steps": trial_steps,
     }
     opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
             "hold_min": hold_min}
@@ -914,11 +996,12 @@ def main(
     timeout_min: int = 0,
     batch_size: int = 0,  # 0: per-GPU default from BATCH_SIZE
     hold_min: float = 0.0,
+    trial_steps: int = 50,
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
-                              stall_min, commit_min, timeout_min, batch_size, hold_min)
+                              stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, Hashable, List, Mapping, Optional, Protocol, Sequence, Set
 
 from calc_coprocessor import extract_and_eval_expr
-from graft_common import calc_zone_allows, clamp_token_spans
+from graft_common import DEFAULT_CALC_REPEAT_LIMIT, calc_zone_allows, clamp_token_spans
 
 # Tiers by expected generation length, longest first (base-model smoke runs: assembly and trig3d think far longer
 # than stackup), so the long sequences start early and the tail of a run is short.
@@ -52,17 +52,33 @@ def order_by_expected_length(records: Sequence[Mapping[str, Any]]) -> List[Mappi
     return sorted(records, key=key)
 
 
+def normalize_calc_expr(expr: str) -> str:
+    """The key the repeat guard counts an expression under: its text without whitespace."""
+    return "".join(expr.split())
+
+
 class CalcInjector:
     """One sequence's calculator: after a sampled `=` that `calc_zone_allows` permits and the coprocessor can
-    evaluate, the result tokens are forced one per step. `calc="off"` never fires (same code path)."""
+    evaluate, the result tokens are forced one per step. `calc="off"` never fires (same code path).
 
-    def __init__(self, tokenizer: Any, calc: str, eq_ids: Set[int]) -> None:
+    Repeat guard: once the same normalized expression has been answered `repeat_limit` times in this sequence, the
+    calculator stays silent for it (the model's own tokens go through, counted in `suppressed_repeats`). It stops
+    loops where the model rewrites the same line after every injected result until the token budget.
+    `repeat_limit=None` (or 0) disables the guard."""
+
+    def __init__(self, tokenizer: Any, calc: str, eq_ids: Set[int],
+                 repeat_limit: Optional[int] = DEFAULT_CALC_REPEAT_LIMIT) -> None:
+        if repeat_limit is not None and repeat_limit < 0:
+            raise ValueError(f"repeat_limit must be >= 0 or None, got {repeat_limit}")
         self.tok = tokenizer
         self.calc = calc
         self.eq_ids = eq_ids
+        self.repeat_limit = repeat_limit or None
         self.queue: Deque[int] = deque()
         self.fires = 0
         self.gate_rejects = 0
+        self.suppressed_repeats = 0
+        self.expr_fires: Dict[str, int] = {}
         self.spans: List[List[int]] = []
         self.injected_text: List[str] = []
 
@@ -85,6 +101,10 @@ class CalcInjector:
         res = extract_and_eval_expr(stripped)
         if res is None:
             return None
+        key = normalize_calc_expr(res[0])
+        if self.repeat_limit is not None and self.expr_fires.get(key, 0) >= self.repeat_limit:
+            self.suppressed_repeats += 1
+            return None
         if gate_allows is not None and not gate_allows():
             self.gate_rejects += 1
             return None
@@ -92,6 +112,7 @@ class CalcInjector:
         inject_ids = self.tok.encode(inject, add_special_tokens=False)
         if not inject_ids:
             return None
+        self.expr_fires[key] = self.expr_fires.get(key, 0) + 1
         self.spans.append([gen_len, gen_len + len(inject_ids)])
         self.injected_text.append(inject)
         self.fires += 1
@@ -124,6 +145,7 @@ def build_generation_record(
         "think_tokens": think_tokens,
         "calc_fires": injector.fires,
         "gate_rejects": injector.gate_rejects,
+        "calc_suppressed_repeats": injector.suppressed_repeats,
         "injected_token_spans": spans,
         "injected_char_spans": injected_char_spans,
         "injected_text": list(injector.injected_text),

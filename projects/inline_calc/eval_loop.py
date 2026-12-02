@@ -22,7 +22,8 @@ from geo_bench import TIERS, extract_graded_answer, verify_prediction
 from run_state import append_jsonl, prepare_resumable, read_jsonl_repair, truncate_jsonl_lines, write_json_atomic
 
 # Bump when generation or scoring semantics change, so old result files are not resumed into new ones.
-EVAL_PROTOCOL = "inline-calc-eval-v3"  # v3: continuous batching, per-problem sampling generators
+# v3: continuous batching, per-problem sampling generators. v4: calculator repeat guard (calc_repeat_limit).
+EVAL_PROTOCOL = "inline-calc-eval-v4"
 
 
 def records_digest(records: Sequence[Mapping[str, Any]]) -> str:
@@ -55,6 +56,7 @@ def score_row(rec: Mapping[str, Any], g: Mapping[str, Any]) -> Dict[str, Any]:
         "answer_ok": extract_graded_answer(g["text"], rec["tier"]) is not None,
         "recheck_count": count_completion_rechecks(g["text"]),
         **{k: g[k] for k in keep},
+        "calc_suppressed_repeats": int(g.get("calc_suppressed_repeats", 0)),
         "injected_text": list(g.get("injected_text", [])),
         "prediction": g["text"],
     }
@@ -86,6 +88,9 @@ def summarize(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         "calc_fires": sum(r["calc_fires"] for r in rows),
         "calc_fires_per_problem": _mean([r["calc_fires"] for r in rows]),
         "problems_with_calc_fire_rate": round(sum(r["calc_fires"] > 0 for r in rows) / n, 4),
+        "calc_suppressed_repeats": sum(r.get("calc_suppressed_repeats", 0) for r in rows),
+        "problems_with_suppressed_repeat_rate": round(
+            sum(r.get("calc_suppressed_repeats", 0) > 0 for r in rows) / n, 4),
         "mean_verifier_reward": _mean([r["reward"] for r in rows]),
     }
 
@@ -271,6 +276,7 @@ def run_rollouts(
             "dropped_unfinished": tot("dropped_unfinished"),
             "pass_rate": round(tot("passed") / max(1, n_comp), 4),
             "injected_token_fraction": round(tot("injected_tokens") / max(1, tot("gen_tokens")), 5),
+            "calc_suppressed_repeats": tot("calc_suppressed_repeats"),
             "out_path": str(out_path),
             "injected_spans_path": str(side_path),
         }

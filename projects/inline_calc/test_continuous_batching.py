@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 import continuous_batching as cb
+from calc_reward import completion_message
 import eval_loop
 import graft_common
 
@@ -287,6 +288,126 @@ class TestStreamingDrivers(unittest.TestCase):
         eval_loop.run_rollouts(records, 3, 101, stream_with_stub(2), group_fn2, {"mode": "rollouts"},
                                out_path=self.tmp / "grpo2.jsonl", log=lambda s: None)
         self.assertEqual(dict(groups), dict(again))
+
+
+class ChatCharTokenizer(CharTokenizer):
+    """CharTokenizer with the MiMo chat template port and offsets, for loss-mask checks."""
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kw):
+        return graft_common.render_mimo_chat(messages, add_generation_prompt=add_generation_prompt)
+
+    def __call__(self, text: str, add_special_tokens: bool = False, return_offsets_mapping: bool = False):
+        out: Dict[str, Any] = {"input_ids": self.encode(text)}
+        if return_offsets_mapping:
+            out["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+        return out
+
+
+def drive_injector(script: str, repeat_limit: Optional[int]) -> Dict[str, Any]:
+    """Feed `script` (the model's own characters) through one CalcInjector: a forced token replaces sampling, and
+    the script resumes after the injection, like a model that ignores the result and keeps its own line."""
+    tok = CharTokenizer()
+    inj = cb.CalcInjector(tok, "on", {ord("=")}, repeat_limit)
+    ids: List[int] = []
+    pos = 0
+    while pos < len(script):
+        forced = inj.forced_token(ids)
+        if forced is None:
+            forced = ord(script[pos])
+            pos += 1
+        ids.append(forced)
+    while inj.queue:  # an injection still in flight at the end of the script
+        ids.append(inj.forced_token(ids))
+    return cb.build_generation_record(tok, ids, True, inj, None)
+
+
+class TestRepeatGuard(unittest.TestCase):
+    LOOP = "Let me compute cos(6.04°) =...\n"
+
+    def test_default_limit_is_two(self) -> None:
+        self.assertEqual(graft_common.DEFAULT_CALC_REPEAT_LIMIT, 2)
+        self.assertEqual(cb.CalcInjector(CharTokenizer(), "on", set()).repeat_limit, 2)
+
+    def test_loop_is_cut_after_the_limit(self) -> None:
+        rec = drive_injector("<think>\n" + self.LOOP * 6, repeat_limit=2)
+        self.assertEqual(rec["calc_fires"], 2)
+        self.assertEqual(rec["calc_suppressed_repeats"], 4)
+        self.assertEqual(rec["injected_text"], [" 0.9944487"] * 2)
+        self.assertEqual(rec["text"].count("0.9944487"), 2)
+        # Suppressed lines keep only the model's own tokens.
+        self.assertTrue(rec["text"].endswith(("Let me compute cos(6.04°) =...\n" * 4)))
+        self.assertEqual(rec["injected_tokens"], 2 * len(" 0.9944487"))
+
+    def test_guard_disabled(self) -> None:
+        for limit in (None, 0):
+            rec = drive_injector("<think>\n" + self.LOOP * 6, repeat_limit=limit)
+            self.assertEqual((rec["calc_fires"], rec["calc_suppressed_repeats"]), (6, 0), limit)
+
+    def test_whitespace_variants_count_as_one_expression(self) -> None:
+        script = "<think>\ncos(6.04°) =\ncos( 6.04° ) =\ncos(6.04°)  =\n"
+        rec = drive_injector(script, repeat_limit=2)
+        self.assertEqual((rec["calc_fires"], rec["calc_suppressed_repeats"]), (2, 1))
+        self.assertEqual(cb.normalize_calc_expr(" cos( 6.04° ) "), "cos(6.04°)")
+
+    def test_other_expressions_still_fire(self) -> None:
+        script = "<think>\n" + self.LOOP * 3 + "2*3 =\n7*8 =\n2*3 =\n2*3 =\n"
+        rec = drive_injector(script, repeat_limit=2)
+        self.assertEqual(rec["injected_text"], [" 0.9944487", " 0.9944487", " 6", " 56", " 6"])
+        self.assertEqual(rec["calc_suppressed_repeats"], 2)  # the third cos line and the third 2*3
+
+    def test_limit_one(self) -> None:
+        rec = drive_injector("<think>\n" + self.LOOP * 3, repeat_limit=1)
+        self.assertEqual((rec["calc_fires"], rec["calc_suppressed_repeats"]), (1, 2))
+
+    def test_negative_limit_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            cb.CalcInjector(CharTokenizer(), "on", set(), -1)
+
+    def test_loss_mask_covers_only_fired_injections(self) -> None:
+        gen_script = "<think>\n" + self.LOOP * 4 + "</think><answer>1</answer>"
+        rec = drive_injector(gen_script, repeat_limit=2)
+        msg = completion_message(rec["text"])
+        self.assertIsNotNone(msg)
+        tok = ChatCharTokenizer()
+        prompt = [{"role": "user", "content": "q"}]
+        mask = graft_common.build_completion_loss_mask(tok, prompt, msg, rec["text"], rec["injected_char_spans"])
+        full = tok.apply_chat_template(prompt + [msg])
+        comp = full[len(tok.apply_chat_template(prompt)):]
+        self.assertEqual(len(mask), len(comp))
+        masked = "".join(c for c, m in zip(comp, mask, strict=True) if m == 0)
+        self.assertEqual(masked, " 0.9944487" * 2)
+        self.assertEqual(mask.count(0), rec["injected_tokens"])
+
+    def test_eval_rows_and_summary_count_suppressed_repeats(self) -> None:
+        records = graft_common.build_eval_records(split="test", per_tier=1)
+
+        def gen(jobs, on_result):
+            for i, job in enumerate(jobs):
+                rec = drive_injector("<think>\n" + self.LOOP * (3 + i) + "</think><answer>1</answer>", 2)
+                on_result(job, rec)
+
+        result = eval_loop.run_eval(records, [0], gen, {"protocol": eval_loop.EVAL_PROTOCOL}, out_preds=None,
+                                    log=lambda s: None)
+        s = result["per_seed"][0]
+        self.assertEqual(s["calc_suppressed_repeats"], 1 + 2 + 3)
+        self.assertEqual(s["problems_with_suppressed_repeat_rate"], 1.0)
+        self.assertEqual(s["calc_fires"], 2 * len(records))
+        self.assertEqual(result["across_seeds"]["calc_suppressed_repeats"]["mean"], 6)
+
+    def test_rollout_summary_counts_suppressed_repeats(self) -> None:
+        records = graft_common.build_eval_records(split="train", per_tier=1)
+
+        def gen(jobs, on_result):
+            for job in jobs:
+                on_result(job, drive_injector("<think>\n" + self.LOOP * 4 + "</think><answer>1</answer>", 2))
+
+        def group_fn(rec, group):
+            return None, {}, {"calc_suppressed_repeats": sum(g["calc_suppressed_repeats"] for g in group)}
+
+        with tempfile.TemporaryDirectory() as d:
+            summary = eval_loop.run_rollouts(records, 2, 0, gen, group_fn, {"protocol": eval_loop.EVAL_PROTOCOL},
+                                             out_path=Path(d) / "r.jsonl", log=lambda s: None)
+        self.assertEqual(summary["calc_suppressed_repeats"], 2 * 2 * len(records))
 
 
 if __name__ == "__main__":

@@ -226,6 +226,41 @@ class LockCancelTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run_modal.build_plan("smoke", {**base, "hold_min": 1.0})
 
+    def test_sft_trial_plan_is_separate_from_sft(self) -> None:
+        base = {"hf_user": "", "private": True, "bench_sha": "x", "gen_sha": "y", "sft_yaml_sha": "s",
+                "grpo_yaml_sha": "", "gpucheck_sha": ""}
+        (step,) = run_modal.build_plan("sft-trial", {**base, "trial_steps": 50})
+        (sft,) = run_modal.build_plan("sft", base)
+        self.assertEqual((step["fn"], step["key"], step["kind"]), ("train_sft_trial", "sft-trial", "sft-trial"))
+        self.assertIn(step["kind"], run_modal.TIMEOUT_MIN)
+        self.assertEqual((step["cfg"]["max_steps"], step["cfg"]["save_steps"]), (50, 20))
+        self.assertEqual(step["requires"], [{"key": "data", "cfg": sft["cfg"]["data"]}])
+        arms = step["cfg"]["eval_arms"]
+        self.assertEqual([a["stem"] for a in arms], ["sfttrial_sft-trial_off", "sfttrial_sft-trial_on"])
+        self.assertEqual({(a["cfg"]["limit"], tuple(a["cfg"]["seeds"]), a["cfg"]["max_new_tokens"]) for a in arms},
+                         {(2, (0,), 8192)})
+        keys = run_modal._plan_keys([step])
+        self.assertNotIn("sft", keys)
+        self.assertTrue(all(k.startswith("sft-trial") for k in keys))
+        self.assertEqual(run_modal._model_dir("sft-trial"), f"{run_modal.CKPT}/sft-trial-merged")
+        self.assertEqual(run_modal.build_plan("sft-trial", {**base, "trial_steps": 10})[0]["cfg"]["save_steps"], 5)
+        with self.assertRaises(SystemExit):
+            run_modal.build_plan("sft-trial", {**base, "trial_steps": 1})
+
+    def test_sft_trial_refuses_without_data(self) -> None:
+        base = {"hf_user": "", "private": True, "bench_sha": "x", "gen_sha": "y", "sft_yaml_sha": "s",
+                "grpo_yaml_sha": "", "gpucheck_sha": "", "trial_steps": 50}
+        plan = run_modal.build_plan("sft-trial", base)
+        fn = FakeFn(self.log)
+        with mock.patch.object(run_modal, "_is_done", lambda key, cfg: False), \
+                mock.patch.object(run_modal, "stage_status", lambda d, key, fp: "todo"), \
+                mock.patch.object(run_modal, "_ensure_dirs", lambda: None), \
+                mock.patch.dict(run_modal.STEP_FUNCTIONS, {"train_sft_trial": fn}):
+            with self.assertRaisesRegex(RuntimeError, "data"):
+                run_modal._run_plan("sft-trial", plan, False, OPTS, "orch-1")
+        self.assertEqual(fn.n, 0)  # refused before any GPU call
+        self.assertEqual(self.locks.d, {})
+
     def test_gpucheck_holds_after_a_failed_check_then_raises(self) -> None:
         events: List[str] = []
 

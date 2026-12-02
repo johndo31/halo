@@ -42,7 +42,7 @@ injected results instead of re-checking them.
 | 7. Merge | as step 4 | full checkpoint, published as the submission model |
 | 8. Eval | see below | JSON summary |
 
-`run_modal.py` runs all of this on one Modal RTX PRO 6000 (`--stage smoke|data|sft|grpo|eval|publish|all`;
+`run_modal.py` runs all of this on one Modal RTX PRO 6000 (`--stage smoke|data|sft-trial|sft|grpo|eval|publish|all`;
 `INLINE_CALC_GPU=<type>` picks another GPU type and adds a GPU tag to the smoke file names); see
 [Running on Modal](#running-on-modal) for resuming and monitoring. Round N > 1
 of GRPO starts from round N-1's merged model and trains on its own `offline_grpo_r<N>.jsonl` (the launcher
@@ -125,7 +125,12 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
 - Budget: `--max-new-tokens 16384`. The report includes `hit_limit_rate`, so a cap that decides scores is visible.
 - Reported per seed and as mean/std: `accuracy`, `answer_format_ok_rate`, `finished_rate`, `hit_limit_rate`,
   `mean_think_tokens`, `tokens_per_correct` (all generated tokens / correct answers), `sampled_tokens_per_correct`
-  (without injected tokens), `recheck_rate`, `calc_fires` and `calc_fires_per_problem`, plus per-tier numbers.
+  (without injected tokens), `recheck_rate`, `calc_fires`, `calc_fires_per_problem` and
+  `calc_suppressed_repeats`, plus per-tier numbers.
+- Repeat guard (calc on, evaluation and rollouts alike): the calculator answers one whitespace-normalized expression
+  at most twice per answer (`--calc-repeat-limit N`), then lets the model's own tokens through. It stops loops where
+  the model rewrites the same line after every injected result until the budget. `--no-calc-repeat-guard` turns it
+  off for an ablation.
 - The trained model must be a merged full checkpoint; the evaluator loads multimodal Qwen3.5 checkpoints with
   `AutoModelForImageTextToText` (as Halo does) and fails if text weights are missing.
 - The same tokenizer and chat template (the base model's) are used for every arm.
@@ -172,12 +177,13 @@ modal deploy projects/inline_calc/run_modal.py                                  
 python projects/inline_calc/run_modal.py launch --stage gpucheck                # first: batching parity on the GPU
 python projects/inline_calc/run_modal.py launch --stage smoke                   # 2 problems/tier, base, calc off+on
 python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
+python projects/inline_calc/run_modal.py launch --stage sft-trial               # after data: 50 SFT steps + mini eval
 python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3   # data, base eval, SFT, GRPO r1, eval
 ```
 
 `launch` takes the same flags as before (`--stage`, `--hf-user`, `--round-idx`, `--model-tag`, `--smoke-per-tier`,
 `--calib-per-tier`, `--force`, `--public`, `--stall-min`, `--commit-min`, `--timeout-min`, `--batch-size`,
-`--hold-min`) and runs
+`--hold-min`, `--trial-steps`) and runs
 **the code of the last `modal deploy`**, so redeploy after editing anything in this folder.
 
 **GPU self-check (`--stage gpucheck`).** Run it before trusting calibration or evaluation, and again after

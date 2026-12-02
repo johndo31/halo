@@ -26,6 +26,9 @@ DEFAULT_TOP_P = 0.95
 DEFAULT_TOP_K = 20
 DEFAULT_SEEDS = (0, 1, 2)
 DEFAULT_PER_TIER = 50
+# The calculator answers one normalized expression at most this many times per sequence (repeat guard, see
+# continuous_batching.CalcInjector); 0 disables the guard.
+DEFAULT_CALC_REPEAT_LIMIT = 2
 
 # What Halo's SFT `assistant_message_template` must be for this template.
 ASSISTANT_PREFIX = "<|im_start|>assistant\n"

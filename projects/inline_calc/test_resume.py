@@ -143,6 +143,32 @@ class TestRunState(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             run_state.resolve_adapter_dir(self.tmp / "nonexistent")
 
+    def test_summarize_training_dir(self) -> None:
+        lora = self.tmp / "trial_lora"
+        for step in (40, 50):
+            c = lora / f"checkpoint-{step}"
+            c.mkdir(parents=True)
+            (c / "adapter_config.json").write_text("{}", encoding="utf-8")
+            hist = [{"step": s, "loss": 2.0 - s / 100} for s in range(1, step + 1, 5)]
+            hist.append({"step": 25, "eval_loss": 1.5})
+            (c / "trainer_state.json").write_text(json.dumps({"global_step": step, "max_steps": 50,
+                                                             "log_history": hist}), encoding="utf-8")
+        (lora / "checkpoint-60").mkdir()  # incomplete: listed, but without an adapter
+        (lora / "log").mkdir()
+        (lora / "log" / "run.log").write_text(
+            "{'loss': '1.99', 'grad_norm': 0.5}\nstuff\n{'loss': 1.53, 'epoch': 0.7}\n{'eval_loss': 1.4}\n"
+            "SFT training ended at step 48 of 50.\n", encoding="utf-8")
+        got = run_state.summarize_training_dir(lora)
+        self.assertEqual(got["checkpoints"], ["checkpoint-40", "checkpoint-50", "checkpoint-60"])
+        self.assertEqual(got["checkpoints_with_adapter"], ["checkpoint-40", "checkpoint-50"])
+        self.assertEqual(got["last_checkpoint"], "checkpoint-50")  # checkpoint-60 has no trainer_state.json
+        self.assertEqual((got["log_loss_count"], got["log_loss_first"], got["log_loss_last"]), (2, 1.99, 1.53))
+        self.assertEqual((got["log_completed"], got["log_ended_short"]), (False, [48, 50]))
+        self.assertEqual((got["last_checkpoint_global_step"], got["max_steps"]), (50, 50))
+        self.assertEqual((got["loss_first"], got["loss_last"]), ([1, 1.99], [46, 1.54]))
+        self.assertEqual(run_state.summarize_training_dir(self.tmp / "missing"),
+                         {"checkpoints": [], "checkpoints_with_adapter": []})
+
 
 class TestWatchdog(unittest.TestCase):
     def _run(self, code: str, **kw: Any) -> bytes:

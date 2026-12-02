@@ -17,6 +17,9 @@ Evaluation (the `finetune.eval_command`):
   budget was hit, so the cap is visible instead of silently deciding the score.
 - Four arms via flags: base or trained model (`--model`) x calculator off or on (`--calc off|on`).
   `--calc gate` adds an optional learned probe on top of the deterministic trigger (experimental).
+- Repeat guard (calc on, evaluation and rollouts alike): the calculator answers one whitespace-normalized
+  expression at most `--calc-repeat-limit` times per sequence (default 2), then lets the model's own tokens
+  through and counts `calc_suppressed_repeats`; `--no-calc-repeat-guard` disables it for an ablation.
 - The trained model is loaded as a merged full checkpoint (made with Halo's
   scripts/after_training/merge_peft_adapters.py); no adapters are applied here.
 
@@ -43,6 +46,7 @@ from continuous_batching import CalcInjector, Job, build_generation_record, run_
 from eval_loop import EVAL_PROTOCOL, records_digest, run_eval, run_rollouts
 from graft_common import (
     BASE_MODEL,
+    DEFAULT_CALC_REPEAT_LIMIT,
     DEFAULT_PER_TIER,
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
@@ -319,10 +323,12 @@ class HFRowBackend:
         top_p: float,
         top_k: int,
         device: torch.device,
+        calc_repeat_limit: Optional[int] = DEFAULT_CALC_REPEAT_LIMIT,
     ) -> None:
         self.model = model
         self.tok = tokenizer
         self.calc = calc
+        self.calc_repeat_limit = calc_repeat_limit
         self.eq_ids = eq_ids
         self.gate = gate
         self.temperature = temperature
@@ -365,7 +371,7 @@ class HFRowBackend:
         if self.gate is not None:
             self.hidden["last"] = torch.cat(hidden)
         ids: List[List[int]] = [[] for _ in jobs]
-        injectors = [CalcInjector(self.tok, self.calc, self.eq_ids) for _ in jobs]
+        injectors = [CalcInjector(self.tok, self.calc, self.eq_ids, self.calc_repeat_limit) for _ in jobs]
         gens = [torch.Generator(device=self.device).manual_seed(j.seed) for j in jobs]
         tokens = self._choose(torch.cat(logits), ids, injectors, gens)
         if self.cache is not None:
@@ -525,10 +531,11 @@ def generate_stream(
     top_p: float,
     top_k: int,
     device: torch.device,
+    calc_repeat_limit: Optional[int] = DEFAULT_CALC_REPEAT_LIMIT,
 ) -> None:
     """Generate `jobs` with continuous batching over `slots` rows; `on_result(job, record)` as each one ends."""
     backend = HFRowBackend(model, tokenizer, calc=calc, eq_ids=eq_ids, gate=gate, temperature=temperature,
-                           top_p=top_p, top_k=top_k, device=device)
+                           top_p=top_p, top_k=top_k, device=device, calc_repeat_limit=calc_repeat_limit)
     try:
         run_continuous(jobs, backend, slots=slots, eos_ids=eos_ids, max_new_tokens=max_new_tokens,
                        on_result=on_result)
@@ -549,6 +556,8 @@ def run_config(args: argparse.Namespace, records: Sequence[Dict[str, Any]]) -> D
         "model": args.model,
         "tokenizer": args.tokenizer,
         "calc": args.calc,
+        # The repeat guard changes calc-on generations; off-arm rows do not depend on it.
+        "calc_repeat_limit": args.calc_repeat_limit if args.calc != "off" else None,
         "gate_probe": str(args.gate_probe) if args.gate_probe else None,
         "split": args.split,
         "per_tier": args.per_tier,
@@ -572,6 +581,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="on",
         help="off: no injection; on: deterministic trigger (thinking and visible text, never inside <answer>, "
         "code fences or open JSON); gate: on + learned probe (experimental).",
+    )
+    ap.add_argument(
+        "--calc-repeat-limit",
+        type=int,
+        default=DEFAULT_CALC_REPEAT_LIMIT,
+        help="Repeat guard: the calculator answers the same expression (whitespace-normalized) at most N times per "
+        "sequence, then lets the model's own tokens through (counted as calc_suppressed_repeats). 0 disables it.",
+    )
+    ap.add_argument(
+        "--no-calc-repeat-guard",
+        action="store_const",
+        const=0,
+        dest="calc_repeat_limit",
+        help="Disable the repeat guard (ablation; same as --calc-repeat-limit 0).",
     )
     ap.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS), help="Seeds to run (default 0 1 2).")
     ap.add_argument("--seed", type=int, default=None, help="Run a single seed (overrides --seeds).")
@@ -615,6 +638,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--temperature must be > 0: the seeds must sample different completions.")
     if args.seed is not None:
         args.seeds = [args.seed]
+    if args.calc_repeat_limit < 0:
+        ap.error("--calc-repeat-limit must be >= 0 (0 disables the guard).")
 
     t_start = time.perf_counter()
     records = build_eval_records(split=args.split, per_tier=args.per_tier, limit=args.limit)
@@ -659,6 +684,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             top_p=args.top_p,
             top_k=args.top_k,
             device=device,
+            calc_repeat_limit=args.calc_repeat_limit,
         )
 
     if args.dump_offline_grpo is not None:
@@ -696,8 +722,9 @@ def dump_offline_grpo(tokenizer: Any, records, args, config, generate, t_start: 
         loss_masks: List[List[int]] = []
         side: List[Dict[str, Any]] = []
         stats = {"completions": 0, "passed": 0, "gen_tokens": 0, "injected_tokens": 0,
-                 "dropped_unfinished": 0, "degenerate": 0}
+                 "dropped_unfinished": 0, "degenerate": 0, "calc_suppressed_repeats": 0}
         for g in group:
+            stats["calc_suppressed_repeats"] += g.get("calc_suppressed_repeats", 0)
             msg = completion_message(g["text"]) if g["finished"] else None
             if msg is None:
                 stats["dropped_unfinished"] += 1
@@ -707,7 +734,8 @@ def dump_offline_grpo(tokenizer: Any, records, args, config, generate, t_start: 
             completions.append([msg])
             rewards.append(bd.total)
             loss_masks.append(loss_mask)
-            side.append({k: g[k] for k in ("gen_tokens", "injected_tokens", "injected_token_spans", "injected_text")})
+            side.append({k: g[k] for k in ("gen_tokens", "injected_tokens", "injected_token_spans", "injected_text",
+                                           "calc_suppressed_repeats")})
             stats["completions"] += 1
             stats["passed"] += int(bd.passed)
             stats["gen_tokens"] += g["gen_tokens"]

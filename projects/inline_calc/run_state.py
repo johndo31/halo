@@ -238,6 +238,45 @@ def resolve_adapter_dir(lora_dir: str | Path) -> str:
     )
 
 
+_LOG_LOSS = re.compile(r"""['"]loss['"]:\s*['"]?([-+0-9.eE]+|nan|inf)""")
+
+
+def summarize_training_dir(lora_dir: str | Path) -> Dict[str, Any]:
+    """What a Hugging Face Trainer run left in `lora_dir`, for a DONE marker: every `checkpoint-<N>` (and whether it
+    holds an adapter), the newest complete checkpoint's `trainer_state.json` (global step, max steps, first and last
+    logged train loss), and from Halo's console log (`log/run.log`) the logged losses and how the run ended, which also
+    covers steps after the last checkpoint."""
+    root = Path(lora_dir)
+    ckpts = sorted(
+        (int(m.group(1)), c) for c in (root.iterdir() if root.is_dir() else ())
+        if c.is_dir() and (m := re.fullmatch(r"checkpoint-(\d+)", c.name))
+    )
+    out: Dict[str, Any] = {
+        "checkpoints": [c.name for _, c in ckpts],
+        "checkpoints_with_adapter": [c.name for _, c in ckpts if (c / "adapter_config.json").is_file()],
+    }
+    states = [c / "trainer_state.json" for _, c in ckpts if (c / "trainer_state.json").is_file()]
+    if states:  # the newest checkpoint that was written out completely
+        state = json.loads(states[-1].read_text(encoding="utf-8"))
+        losses = [(e["step"], e["loss"]) for e in state.get("log_history", []) if "loss" in e and "step" in e]
+        out.update(last_checkpoint=states[-1].parent.name, last_checkpoint_global_step=state.get("global_step"),
+                   max_steps=state.get("max_steps"), loss_first=list(losses[0]) if losses else None,
+                   loss_last=list(losses[-1]) if losses else None)
+    log_path = root / "log" / "run.log"
+    if log_path.is_file():
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        log_losses = [float(v) for v in _LOG_LOSS.findall(text)]
+        short = re.findall(r"training ended at step (\d+) of (\d+)", text)
+        out.update(
+            log_loss_count=len(log_losses),
+            log_loss_first=log_losses[0] if log_losses else None,
+            log_loss_last=log_losses[-1] if log_losses else None,
+            log_completed="training completed successfully" in text,
+            log_ended_short=[int(x) for x in short[-1]] if short else None,
+        )
+    return out
+
+
 # -------------------------------------------------------------------------------------------------
 # Stall watchdog
 # -------------------------------------------------------------------------------------------------
