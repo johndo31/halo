@@ -26,8 +26,11 @@ re-derived by hand until it ran out of tokens. The rounding error (at most 5e-4)
 0.01 mm / 0.05 deg tolerances, and the SFT traces are built from the same calculator output, so training data
 and inference look alike.
 
-The model is then fine-tuned with Halo (SFT, then offline GRPO) to write such expressions and to accept the
-injected results instead of re-checking them.
+The model is then fine-tuned with Halo (LoRA SFT) to write such expressions and to accept the injected results
+instead of re-checking them. The submitted model is this SFT model: model tag `sft`, merged checkpoint
+`inline_calc/checkpoints/sft-merged` on the Modal Volume, published as `Johndo3/inline-calc-mimo-9b-sft`. An
+offline GRPO round (with calculator tokens masked out of the loss) is implemented but has not been run; it is an
+optional next step (steps 5 to 7 below).
 
 ## Pipeline
 
@@ -37,19 +40,19 @@ injected results instead of re-checking them.
 | 2. Publish data | upload `sft_train.jsonl` as `data/train.jsonl` of `Johndo3/inline-calc-sft` (`run_modal.py --stage data --hf-user ...`) | public HF dataset |
 | 3. SFT | `python scripts/training/sft.py projects/inline_calc/sft_mimo_9b.yaml` | LoRA adapter |
 | 4. Merge | `python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-<step> --output_dir <merged>` | full checkpoint |
-| 5. Rollouts | `python projects/inline_calc/eval_inline_calc.py --model <merged> --calc on --split train --per-tier 150 --num-generations 8 --max-new-tokens 8192 --dump-offline-grpo offline_grpo_r1.jsonl` | scored GRPO rows + `offline_grpo_r1.injected.jsonl` |
-| 6. GRPO | `python scripts/training/grpo/offline.py projects/inline_calc/grpo_mimo_9b.yaml --model_name_or_path=<merged> --output_dir=<lora>` | LoRA adapter |
-| 7. Merge | as step 4 | full checkpoint, published as the submission model |
+| 5. Rollouts (optional RL) | `python projects/inline_calc/eval_inline_calc.py --model <merged> --calc on --split train --per-tier 150 --num-generations 8 --max-new-tokens 8192 --dump-offline-grpo offline_grpo_r1.jsonl` | scored GRPO rows + `offline_grpo_r1.injected.jsonl` |
+| 6. GRPO (optional RL) | `python scripts/training/grpo/offline.py projects/inline_calc/grpo_mimo_9b.yaml --model_name_or_path=<merged> --output_dir=<lora>` | LoRA adapter |
+| 7. Merge (optional RL) | as step 4 | full checkpoint (`grpo-r1`) |
 | 8. Eval | see below | JSON summary |
 
-`run_modal.py` runs all of this on one Modal RTX PRO 6000 (`--stage smoke|data|sft-trial|sft|grpo|eval|publish|all`;
-`INLINE_CALC_GPU=<type>` picks another GPU type and adds a GPU tag to the smoke file names); see
-[Running on Modal](#running-on-modal) for resuming and monitoring. Round N > 1
-of GRPO starts from round N-1's merged model and trains on its own `offline_grpo_r<N>.jsonl` (the launcher
-writes a per-round copy of the config, because Halo does not take `dataset` on the command line).
+`run_modal.py` runs all of this on one Modal RTX PRO 6000 (stages below; `INLINE_CALC_GPU=<type>` picks another
+GPU type and adds a GPU tag to the smoke file names); see [Running on Modal](#running-on-modal) for resuming and
+monitoring. The SFT run takes 216 optimizer steps, about 25 minutes. Optional RL: round N > 1 of GRPO starts from
+round N-1's merged model and trains on its own `offline_grpo_r<N>.jsonl` (the launcher writes a per-round copy of
+the config, because Halo does not take `dataset` on the command line).
 
-Both configs point at public Hugging Face datasets on the `Johndo3` account, `Johndo3/inline-calc-sft` and
-`Johndo3/inline-calc-grpo-r1`; both must be public before a clean-checkout rerun.
+The SFT config reads the public dataset `Johndo3/inline-calc-sft`; the GRPO config reads `Johndo3/inline-calc-grpo-r1`,
+which exists only after an RL round.
 
 ### Data format
 
@@ -138,9 +141,11 @@ One command scores one model under one calculator setting over three seeds:
 ```bash
 python projects/inline_calc/eval_inline_calc.py --model XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B --calc off   # base, calc off
 python projects/inline_calc/eval_inline_calc.py --model XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B --calc on    # base, calc on
-python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-grpo-r1 --calc off   # trained, calc off
-python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-grpo-r1 --calc on    # trained, calc on
+python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-sft --calc off   # trained, calc off
+python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-sft --calc on    # trained, calc on
 ```
+
+On an RTX PRO 6000 add `--batch-size 32` (the evaluator's default is sized for a larger GPU).
 
 - The test split (150 problems, 50 per tier) is generated in-process; no data file is read.
 - Sampling: temperature 0.6, top_p 0.95, top_k 20 (Qwen's thinking settings), seeds 0 1 2 (`--seed N` runs one).
@@ -173,19 +178,29 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
   Each problem's seed is fixed by (seed, problem id), so a resumed run samples as an uninterrupted one would.
   `--dump-offline-grpo` resumes the same way, per prompt group (`<out>.progress.jsonl` is the source of truth).
 
-The headline comparison is base vs trained with the calculator on (the same command for both); the calc-off
-arms show how much of the change comes from the calculator and how much from the weights.
+The headline comparison is the same trained model with the calculator off vs on (same weights, only the
+calculator differs); then trained vs base, both with the calculator on and against the base model as it ships
+(calculator off). The base model with the calculator on shows that the calculator alone does not help.
 
 The predictions JSONL also records the injected strings (`injected_text`) per problem.
 
-GPU: RTX PRO 6000 (96 GB; `hardware: RTX 6000 PRO` in `competition/submission.yaml`). On the same 15 smoke
-problems it generated about 180 tokens/s against about 133 on a B200, at $3.39/h against $7.49/h on Modal.
-Runtime estimate for a full arm (not measured yet): continuous batching with 32 slots on the RTX PRO 6000
-(75 on a B200; table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`). The KV cache costs about
-about 1 GB per sequence at 30k tokens, so batch 32 needs about 50 GB with the weights. The base model thinks
-long (up to the 30k budget): roughly 30 to 60 minutes per seed, about 1.5 to 3 hours per base
-arm for three seeds. A trained model that thinks in a few hundred tokens should take minutes per arm. Smoke
-results and markers carry the GPU type in their names (`smoke_n2_rtxpro6000_base_on`).
+GPU: RTX PRO 6000 (96 GB, $3.39/h on Modal; `hardware: RTX 6000 PRO` in `competition/submission.yaml`).
+Continuous batching runs 32 slots on it (table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`); the
+KV cache costs about 1 GB per sequence at 30k tokens, so batch 32 needs about 50 GB with the weights. The final
+eval (trained model 3 seeds, base model 1 seed, both arms) took about 2 hours; the base model thinks long, the
+trained model in a few hundred tokens. Smoke results and markers carry the GPU type in their names
+(`smoke_n2_rtxpro6000_base_on`).
+
+### Reported numbers: exact commands
+
+```bash
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1   # main benchmark, 4 arms
+python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30   # rephrased 60, GSM8K 100
+```
+
+`--stage eval` runs one step per (model, seed), both calculator arms: the trained model over seeds 0, 1, 2 and
+the base model over `--eval-base-seeds` seeds (1 to 3, default 3), into `evals/final_s<seed>_<tag>_<calc>.json`.
+Adding base seeds later (`--eval-base-seeds 3`) runs only the missing steps.
 
 ## Out-of-distribution sets (`ood_eval.py`)
 
@@ -214,13 +229,14 @@ transfers to plain word-problem arithmetic, and that fine-tuning did not cost ge
 ```bash
 python projects/inline_calc/eval_inline_calc.py --model <merged> --calc on --test-set rephrased --ood-limit 15 --seed 0
 python projects/inline_calc/eval_inline_calc.py --model <merged> --calc on --test-set gsm8k --ood-limit 100 --seed 0
-python projects/inline_calc/run_modal.py launch --stage ood --model-tag grpo-r1 --ood-base     # both arms, base too
-python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1 --eval-ood   # final eval + OOD sets
+python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30   # both arms, base too
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-ood   # final eval + OOD sets
 ```
 
+`--ood-limit` (in `eval_inline_calc.py`) sizes one OOD set: rephrased problems per tier or GSM8K problems.
 `--stage ood` runs both calculator arms on both sets for `--model-tag` (and the base model with `--ood-base`),
 seed 0, 30k budget, into `evals/ood_rephrased_n<N>_<tag>_<calc>.json` and `evals/ood_gsm8k_n<N>_<tag>_<calc>.json`
-(`--ood-per-tier`, `--ood-gsm8k-n`). `--stage eval --eval-ood` appends the same steps (same keys, so finished
+(`--ood-per-tier`, default 15, so 30 gives 60 problems; `--ood-gsm8k-n`, default 100). `--stage eval --eval-ood` appends the same steps (same keys, so finished
 ones are skipped) for the base model and `--model-tag` after the main eval. Their run configs and step markers
 carry the test set name, the `ood_eval.py` digest and the eval protocol, so results of a changed renderer or loader
 are refused instead of mixed; geo runs keep their configs unchanged.
@@ -237,14 +253,34 @@ modal deploy projects/inline_calc/run_modal.py                                  
 python projects/inline_calc/run_modal.py launch --stage gpucheck                # first: batching parity on the GPU
 python projects/inline_calc/run_modal.py launch --stage smoke                   # 2 problems/tier, base, calc off+on
 python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
+python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3  # generate, publish the SFT rows
 python projects/inline_calc/run_modal.py launch --stage sft-trial               # after data: 50 SFT steps + mini eval
-python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3   # data, base eval, SFT, GRPO r1, eval
+python projects/inline_calc/run_modal.py launch --stage sft                     # 216 steps (~25 min), then merge
+python projects/inline_calc/run_modal.py launch --stage quickeval --model-tag sft --quick-per-tier 15
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1
+python projects/inline_calc/run_modal.py launch --stage publish --model-tag sft --hf-user Johndo3
 ```
 
-`launch` takes the same flags as before (`--stage`, `--hf-user`, `--round-idx`, `--model-tag`, `--smoke-per-tier`,
-`--calib-per-tier`, `--force`, `--public`, `--stall-min`, `--commit-min`, `--timeout-min`, `--batch-size`,
-`--hold-min`, `--trial-steps`, `--quick-per-tier`, `--ood-base`, `--ood-per-tier`, `--ood-gsm8k-n`, `--eval-ood`) and runs
-**the code of the last `modal deploy`**, so redeploy after editing anything in this folder.
+Stages:
+
+| stage | what it does |
+| --- | --- |
+| `gpucheck` | continuous-batching parity against stock `generate` on the GPU (below) |
+| `smoke` | base model, both arms, `--smoke-per-tier` problems per tier, 4k budget |
+| `calib` | difficulty calibration on the base model before training: both arms, `--calib-per-tier` per tier, seed 0, 30k |
+| `data` | generate the dataset; with `--hf-user`, upload the SFT rows |
+| `sft-trial` | `--trial-steps` SFT steps (default 50), merge, a 2-per-tier eval of both arms |
+| `sft` | full LoRA SFT, merge into `checkpoints/sft-merged` (model tag `sft`) |
+| `quickeval` | a first look at `--model-tag`: both arms, `--quick-per-tier` per tier, seed 0, 30k |
+| `eval` | final eval: `--model-tag` over 3 seeds, base over `--eval-base-seeds`; `--eval-ood` appends `ood` |
+| `ood` | rephrased and GSM8K sets, both arms, for `--model-tag` (and base with `--ood-base`) |
+| `publish` | upload `--model-tag`'s merged checkpoint as `<hf-user>/inline-calc-mimo-9b-<tag>` |
+| `grpo` | optional RL: rollouts, upload, offline GRPO round `--round-idx`, merge (`grpo-r<N>`) |
+| `all` | data, base eval, SFT, GRPO round 1, eval of `grpo-r1` |
+
+`--model-tag` defaults to `sft`. `launch` also takes `--force`, `--public`, `--stall-min`, `--commit-min`,
+`--timeout-min`, `--batch-size` and `--hold-min`, and runs **the code of the last `modal deploy`**, so redeploy
+after editing anything in this folder.
 
 **GPU self-check (`--stage gpucheck`).** Run it before trusting calibration or evaluation, and again after
 changing the generation code. One GPU step (45 min timeout, stall watchdog as usual) runs `gpu_selfcheck.py` on
@@ -285,7 +321,7 @@ the hold file's beats continued through the sleep and ended with `completed: tru
 
 **GPU type.** A deploy bakes `INLINE_CALC_GPU` into the functions, so each GPU type is its own app,
 `halo-inline-calc-<gpu>` (default `halo-inline-calc-rtxpro6000`). To use another GPU, deploy and launch with the
-same variable: `INLINE_CALC_GPU=B200 modal deploy ...`, then `INLINE_CALC_GPU=B200 python ... launch ...`.
+same variable: `INLINE_CALC_GPU=H100 modal deploy ...`, then `INLINE_CALC_GPU=H100 python ... launch ...`.
 Launching a GPU type that is not deployed fails with a hint.
 
 **One run per step.** At start the orchestrator locks every step of its plan (Modal Dict `halo-inline-calc-locks`,
@@ -357,7 +393,7 @@ python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order,
 
 ## Known limitations
 
-- **Calculator-injected tokens are masked out of GRPO loss (not SFT).** `eval_inline_calc.py --dump-offline-grpo`
+- **Calculator-injected tokens are masked out of GRPO loss (not SFT); no GRPO round has run yet.** `eval_inline_calc.py --dump-offline-grpo`
   aligns injected character spans against the exact chat-rendered completion tokenization and writes an optional
   per-token `completion_loss_mask` (0 on calculator-injected tokens, 1 on model-sampled tokens) that Halo's
   `OfflineGRPOTrainer` uses for both the loss numerator and normalizer while keeping `completion_attention_mask`
@@ -370,9 +406,8 @@ python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order,
   procedurally generated positives (benchmark thinking lines) and negatives (code with `=`, assignments, prose),
   held out by problem, and reports held-out accuracy and false-positive rate. It has not been validated on a
   GPU; the default trigger (`--calc on`) is deterministic.
-- **Not measured yet:** runtime, accuracy at full scale, and whether HF generation of the hybrid-attention
-  Qwen3.5 architecture is fast enough in the image. The first smoke run (2 problems per tier) showed the base
-  model does write parseable expressions, often in the visible answer after an empty `<think></think>`.
+- **Seeds.** The base model on the main benchmark and both OOD sets ran with one seed; the trained model on the
+  main benchmark with three.
 - The benchmark is synthetic and narrow (AABB geometry, closed-form arithmetic); gains here say nothing about
   general reasoning.
 - **Batched generation is tied to the transformers version.** The continuous-batching backend (merging and

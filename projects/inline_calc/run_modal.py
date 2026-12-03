@@ -34,9 +34,10 @@ Run from the repository root (README.md: resuming, monitoring), with the Python 
     python projects/inline_calc/run_modal.py launch --stage sft-trial              # 50-step SFT + merge + mini eval
     python projects/inline_calc/run_modal.py launch --stage sft
     python projects/inline_calc/run_modal.py launch --stage grpo --round-idx 1
-    python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1
-    python projects/inline_calc/run_modal.py launch --stage ood --model-tag grpo-r1 --ood-base  # rephrased, GSM8K
-    python projects/inline_calc/run_modal.py launch --stage publish --model-tag grpo-r1 --hf-user Johndo3
+    python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1
+    python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30  # rephrased, GSM8K
+    python projects/inline_calc/run_modal.py launch --stage publish --model-tag sft --hf-user Johndo3
+    python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1   # after an optional GRPO round
     python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3
     python projects/inline_calc/run_modal.py status fc-XXXX     # running / finished / failed, plus held step locks
     python projects/inline_calc/run_modal.py cancel fc-XXXX     # cancel its GPU call, then the chain, then free locks
@@ -1014,7 +1015,7 @@ def _make_args(
     stage: str = "smoke",
     hf_user: str = "",
     round_idx: int = 1,
-    model_tag: str = "grpo-r1",
+    model_tag: str = "sft",  # the submitted model; grpo-r<N> after an optional GRPO round
     smoke_per_tier: int = 2,
     calib_per_tier: int = 10,
     force: bool = False,
@@ -1063,7 +1064,7 @@ def main(
     stage: str = "smoke",
     hf_user: str = "",
     round_idx: int = 1,
-    model_tag: str = "grpo-r1",
+    model_tag: str = "sft",
     smoke_per_tier: int = 2,
     calib_per_tier: int = 10,
     force: bool = False,
