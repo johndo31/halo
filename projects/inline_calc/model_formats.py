@@ -29,9 +29,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 PROJECT_DIR = Path(__file__).resolve().parent
 REPO_DIR = PROJECT_DIR.parent.parent
 
-FAMILIES = ("mimo", "gpt-oss", "gemma")
+FAMILIES = ("mimo", "gpt-oss", "gemma", "gemma-e4b")
 DEFAULT_FAMILY = "mimo"
-_ALIASES = {"gptoss": "gpt-oss", "gpt_oss": "gpt-oss", "gemma4": "gemma", "gemma-4": "gemma"}
+_ALIASES = {"gptoss": "gpt-oss", "gpt_oss": "gpt-oss", "gemma4": "gemma", "gemma-4": "gemma", "gemma4-e4b": "gemma-e4b",
+            "e4b": "gemma-e4b"}
 
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
@@ -78,6 +79,8 @@ class ModelFormat:
     eos_tokens: Tuple[str, ...] = ()
     # Short key prefix for run_modal step keys, files and checkpoints ("" keeps MiMo's names unchanged).
     key_prefix: str = ""
+    # Prefix of the native SFT data (files, data step, Hub dataset): models whose rows render identically share it.
+    data_key: str = ""
     # GPU of the SFT stage when it differs from the eval GPU (None: the launcher's GPU).
     train_gpu: Optional[str] = None
     # Tokens whose ids the exported config must not list as eos (training-only terminators, see restore_export_eos).
@@ -87,6 +90,10 @@ class ModelFormat:
     @property
     def is_mimo(self) -> bool:
         return self.family == "mimo"
+
+    @property
+    def is_gemma(self) -> bool:
+        return self.family.startswith("gemma")
 
     def chat_template_path(self) -> Optional[Path]:
         return None if self.chat_template is None else REPO_DIR / self.chat_template
@@ -107,7 +114,7 @@ class ModelFormat:
         """The canonical `<think>R</think>C` view of a completion decoded with its special tokens."""
         if self.family == "gpt-oss":
             return _harmony_to_canonical(native)
-        if self.family == "gemma":
+        if self.is_gemma:
             return _gemma_to_canonical(native)
         return native
 
@@ -228,6 +235,12 @@ def _gemma_to_canonical(text: str) -> str:
 # - gemma-4-26B-A4B: 25 sliding layers x 8 KV heads x 256 dims + 5 full layers x 2 KV heads x 512 dims, x 2 (K, V)
 #   x 2 B = 200 + 20 = 220 KiB/token; 8.3k tokens -> ~1.83 GB per sequence. Weights ~52 GB bf16. Free ~38 GB ->
 #   19 GB / 1.83 GB = 10 slots.
+# - gemma-4-E4B (dense, 42 layers): the last 18 layers are KV-shared (they read an earlier layer's keys/values and
+#   add no cache layer), so 24 layers hold a cache: 20 sliding x 2 KV heads x 256 dims + 4 full x 2 KV heads x 512
+#   dims, x 2 (K, V) x 2 B = 40 + 16 = 56 KiB/token (the 512-token window does not shrink it: every layer is kept at
+#   full length). At 30.3k tokens -> ~1.74 GB per sequence; 24 slots = ~42 GB. Weights 16.0 GB bf16 (8.0B parameters
+#   with the vision/audio towers and per-layer embeddings) + ~6 GB working memory -> ~64 GB of 96 GB, so 24 slots fit
+#   at the full 30k budget (above the half-of-free rule, which would give 21, with ~32 GB headroom).
 # These are estimates, not measurements: a first smoke run should log peak memory before a full eval.
 
 FORMATS: Dict[str, ModelFormat] = {
@@ -268,6 +281,7 @@ FORMATS: Dict[str, ModelFormat] = {
         # <|return|> ends the final answer, <|call|> a tool call (the checkpoint's generation_config lists both).
         eos_tokens=("<|return|>", "<|call|>"),
         key_prefix="gptoss",
+        data_key="gptoss",
         # LoRA keeps the sinks live and frozen, which needs FA4 (or eager); FA4 does not run on the RTX PRO 6000
         # (compute capability 12.x), so the SFT stage runs on a B200.
         train_gpu="B200",
@@ -295,6 +309,28 @@ FORMATS: Dict[str, ModelFormat] = {
         # <|tool_response>, the stop after a tool call).
         eos_tokens=("<turn|>", "<eos>", "<|tool_response>"),
         key_prefix="gemma4",
+        data_key="gemma4",
+    ),
+    "gemma-e4b": ModelFormat(
+        family="gemma-e4b",
+        base_model="google/gemma-4-E4B-it",
+        hf_model_prefix="inline-calc-gemma4-e4b",
+        # Same rows as the 26B: same template (Halo's), same message dicts; the tokenizer configs are identical.
+        hf_dataset="inline-calc-sft-gemma4",
+        sft_yaml="sft_gemma4_e4b.yaml",
+        # google/gemma-4-E4B-it generation_config.json: temperature 1.0, top_p 0.95, top_k 64.
+        temperature=1.0,
+        top_p=0.95,
+        top_k=64,
+        max_new_tokens=30000,
+        batch_size_rtx6000=24,
+        native_markers=True,
+        attn_implementation="sdpa",  # full-attention layers at head_dim 512, as the 26B
+        chat_template=GEMMA_TEMPLATE,
+        think_close_token="<channel|>",
+        eos_tokens=("<turn|>", "<eos>", "<|tool_response>"),
+        key_prefix="gemma4e4b",
+        data_key="gemma4",
     ),
 }
 
@@ -315,7 +351,8 @@ def token_id(tokenizer: Any, token: str) -> int:
     """The id of a special token the tokenizer must know (an unknown token maps to unk or None: refused)."""
     tid = tokenizer.convert_tokens_to_ids(token)
     unk = getattr(tokenizer, "unk_token_id", None)
-    if not isinstance(tid, int) or tid < 0 or (unk is not None and tid == unk and token != getattr(tokenizer, "unk_token", None)):
+    is_unk = unk is not None and tid == unk and token != getattr(tokenizer, "unk_token", None)
+    if not isinstance(tid, int) or tid < 0 or is_unk:
         raise ValueError(f"{getattr(tokenizer, 'name_or_path', 'tokenizer')}: token {token!r} is not in the vocabulary")
     return tid
 

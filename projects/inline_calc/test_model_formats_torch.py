@@ -1,4 +1,5 @@
-"""Generation parity of the continuous-batching backend on tiny random gpt-oss and Gemma 4 models (fp32, CPU).
+"""Generation parity of the continuous-batching backend on tiny random gpt-oss and Gemma 4 models (fp32, CPU): the
+26B-A4B layout (MoE, k_eq_v) and the E4B layout (dense, KV-shared layers, per-layer inputs).
 
 Both families build `DynamicCache(config)` with sliding-window layers that keep only the last window, which the
 left-padded row merge cannot line up with its mask; for these formats HFRowBackend prefills into a config-less
@@ -31,6 +32,7 @@ SPECIALS = {
     "gpt-oss": ["<|return|>", "<|call|>", "<|start|>", "<|end|>", "<|channel|>", "<|message|>"],
     "gemma": ["<turn|>", "<eos>", "<|tool_response>", "<|turn>", "<|channel>", "<channel|>"],
 }
+SPECIALS["gemma-e4b"] = SPECIALS["gemma"]
 VOCAB = 128
 CHAR0 = 16  # ids of printable characters start here (id 0 is padding, specials follow it)
 
@@ -108,6 +110,27 @@ def tiny_model(family: str):
         with torch.no_grad():  # live, non-trivial attention sinks
             for layer in model.model.layers:
                 layer.self_attn.sinks.normal_(0, 1)
+    elif family == "gemma-e4b":
+        from transformers import Gemma4Config, Gemma4ForConditionalGeneration
+
+        # Dense like gemma-4-E4B: per-layer inputs, and the last 2 of 6 layers KV-shared (they read the keys/values
+        # of the last earlier layer of their type and write no cache layer).
+        text = dict(vocab_size=VOCAB, vocab_size_per_layer_input=VOCAB, hidden_size=64, intermediate_size=128,
+                    num_hidden_layers=6, num_attention_heads=4, num_key_value_heads=1, head_dim=16, global_head_dim=32,
+                    attention_k_eq_v=False, enable_moe_block=False, num_kv_shared_layers=2,
+                    hidden_size_per_layer_input=8, sliding_window=4,
+                    layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention",
+                                 "sliding_attention", "full_attention"],
+                    max_position_embeddings=512, final_logit_softcapping=30.0,
+                    rope_parameters={"full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0,
+                                                        "rope_type": "proportional"},
+                                     "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}},
+                    pad_token_id=0, eos_token_id=1, bos_token_id=2)
+        vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2,
+                      num_key_value_heads=2, head_dim=16, global_head_dim=16)
+        model = Gemma4ForConditionalGeneration(Gemma4Config(text_config=text, vision_config=vision, audio_config=None))
+        model.config._attn_implementation = "sdpa"
+        model.config.get_text_config()._attn_implementation = "sdpa"
     else:
         from transformers import Gemma4Config, Gemma4ForConditionalGeneration
 
@@ -218,6 +241,9 @@ class _ParityBase:
                 backend.step()
         cols = backend.mask.shape[1]
         self.assertGreater(cols, 4 * 4)  # far past the 4-token window
+        n_layers = self.model.config.get_text_config().num_hidden_layers
+        shared = getattr(self.model.config.get_text_config(), "num_kv_shared_layers", 0) or 0
+        self.assertEqual(len(backend.cache.layers), n_layers - shared)  # KV-shared layers add no cache layer
         for layer in backend.cache.layers:
             self.assertEqual(type(layer).__name__, "DynamicLayer")
             self.assertEqual(layer.keys.shape[-2], cols)
@@ -263,6 +289,29 @@ class TestGptOssParity(_ParityBase, unittest.TestCase):
 
 class TestGemma4Parity(_ParityBase, unittest.TestCase):
     family = "gemma"
+
+
+class TestGemma4E4BParity(_ParityBase, unittest.TestCase):
+    """Dense Gemma 4 with KV-shared layers (num_kv_shared_layers > 0) and per-layer inputs."""
+
+    family = "gemma-e4b"
+
+    def test_recipe_lora_regex_targets_the_text_tower_only(self) -> None:
+        import re
+
+        import yaml
+
+        from model_formats import PROJECT_DIR
+
+        rx = yaml.safe_load((PROJECT_DIR / self.fmt.sft_yaml).read_text())["lora_target_modules"]
+        self.assertIsInstance(rx, str)
+        linear = [n for n, m in self.model.named_modules() if isinstance(m, torch.nn.Linear)]
+        hit = [n for n in linear if re.fullmatch(rx, n)]
+        self.assertTrue(hit)
+        self.assertTrue(all(n.startswith("model.language_model.layers.") for n in hit))
+        self.assertTrue(any(n.endswith("mlp.down_proj") for n in hit))
+        self.assertTrue(any(n.endswith("self_attn.q_proj") for n in hit))
+        self.assertFalse([n for n in linear if "vision" in n and n in hit])
 
 
 if __name__ == "__main__":

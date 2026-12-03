@@ -26,11 +26,11 @@ Evaluation (the `finetune.eval_command`):
 Rollouts for offline GRPO: `--dump-offline-grpo out.jsonl --split train --num-generations 8`; add
 `--train-phrasing` to re-word the train prompts with the SFT data's training phrasings (train_phrasing.py).
 
-Other models (model_formats.py): `--model-family gpt-oss|gemma` evaluates openai/gpt-oss-20b or
-google/gemma-4-26B-A4B-it (or a merged checkpoint of one, `--model <dir>`) in its native chat format, with its
-recommended sampling, attention implementation and token budget as defaults. The completion is decoded with its special
-tokens and its reasoning markers are mapped onto the `<think>R</think>C` view the trigger and the grader read. The
-default `mimo` runs exactly as before (same prompt, sampling, stop tokens and result fingerprint).
+Other models (model_formats.py): `--model-family gpt-oss|gemma|gemma-e4b` evaluates openai/gpt-oss-20b,
+google/gemma-4-26B-A4B-it or google/gemma-4-E4B-it (or a merged checkpoint of one, `--model <dir>`) in its native chat
+format, with its recommended sampling, attention implementation and token budget as defaults. The completion is
+decoded with its special tokens and its reasoning markers are mapped onto the `<think>R</think>C` view the trigger and
+the grader read. The default `mimo` runs exactly as before (same prompt, sampling, stop tokens and result fingerprint).
 
 Out-of-distribution sets (ood_eval.py): `--test-set rephrased` (geo_bench test problems in new wording) or
 `--test-set gsm8k` (a fixed GSM8K test subset from the Hub), sized by `--ood-limit`; the default `geo` is the
@@ -643,7 +643,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="mimo",
         help="Target model family (model_formats.py): chat format, reasoning markers, stop tokens and the defaults of "
         "--model, --tokenizer, sampling, --max-new-tokens and --batch-size. mimo (default): "
-        f"{BASE_MODEL}; gpt-oss: openai/gpt-oss-20b; gemma: google/gemma-4-26B-A4B-it.",
+        f"{BASE_MODEL}; gpt-oss: openai/gpt-oss-20b; gemma: google/gemma-4-26B-A4B-it; gemma-e4b: "
+        "google/gemma-4-E4B-it.",
     )
     ap.add_argument("--model", default=None,
                     help="Hub id or local dir of a FULL (merged) checkpoint (default: the family's base model).")
@@ -690,21 +691,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"{DEFAULT_OOD_LIMIT}).",
     )
     ap.add_argument("--max-new-tokens", type=int, default=None,
-                    help="Token budget (default per family: mimo 30000, gpt-oss 30000, gemma 8000).")
+                    help="Token budget (default per family: mimo 30000, gpt-oss 30000, gemma 8000, gemma-e4b 30000).")
     ap.add_argument(
         "--batch-size",
         type=int,
         default=None,
         help="Decode slots (continuous batching: a finished sequence's slot is refilled). Default per family, sized "
         "for an RTX 6000 PRO (96 GB) at the family's token budget: mimo 32 (30k tokens; use ~25 on 80 GB GPUs, more "
-        "on larger ones), gpt-oss 16, gemma 10 (estimates, see model_formats.py).",
+        "on larger ones), gpt-oss 16, gemma 10, gemma-e4b 24 (estimates, see model_formats.py).",
     )
     ap.add_argument("--temperature", type=float, default=None,
-                    help=f"Default per family (mimo {DEFAULT_TEMPERATURE}, gpt-oss 1.0, gemma 1.0).")
+                    help=f"Default per family (mimo {DEFAULT_TEMPERATURE}, gpt-oss 1.0, gemma and gemma-e4b 1.0).")
     ap.add_argument("--top-p", type=float, default=None,
-                    help=f"Default per family (mimo {DEFAULT_TOP_P}, gpt-oss 1.0, gemma 0.95).")
+                    help=f"Default per family (mimo {DEFAULT_TOP_P}, gpt-oss 1.0, gemma and gemma-e4b 0.95).")
     ap.add_argument("--top-k", type=int, default=None,
-                    help=f"Default per family (mimo {DEFAULT_TOP_K}, gpt-oss 0 = none, gemma 64).")
+                    help=f"Default per family (mimo {DEFAULT_TOP_K}, gpt-oss 0 = none, gemma and gemma-e4b 64).")
     ap.add_argument("--gate-probe", type=Path, default=None, help="Saved probe (.pt) for --calc gate; fit if absent.")
     ap.add_argument("--save-gate-probe", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)
