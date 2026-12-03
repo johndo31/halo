@@ -629,9 +629,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--batch-size",
         type=int,
-        default=75,
-        help="Decode slots (continuous batching: a finished sequence's slot is refilled). 75 fits a B200 at 16k "
-        "tokens; use ~25 on 80 GB GPUs.",
+        default=32,
+        help="Decode slots (continuous batching: a finished sequence's slot is refilled). 32 fits an RTX 6000 PRO "
+        "(96 GB) at the 30k-token budget; use ~25 on 80 GB GPUs, more on larger ones.",
     )
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     ap.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
