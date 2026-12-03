@@ -274,7 +274,7 @@ Stages:
 | `quickeval` | a first look at `--model-tag`: both arms, `--quick-per-tier` per tier, seed 0, 30k |
 | `eval` | final eval: `--model-tag` over 3 seeds, base over `--eval-base-seeds`; `--eval-ood` appends `ood` |
 | `ood` | rephrased and GSM8K sets, both arms, for `--model-tag` (and base with `--ood-base`) |
-| `publish` | upload `--model-tag`'s merged checkpoint as `<hf-user>/inline-calc-mimo-9b-<tag>` |
+| `publish` | upload `--model-tag`'s merged checkpoint as `<hf-user>/inline-calc-mimo-9b-<tag>` (other models below) |
 | `grpo` | optional RL: rollouts, upload, offline GRPO round `--round-idx`, merge (`grpo-r<N>`) |
 | `all` | data, base eval, SFT, GRPO round 1, eval of `grpo-r1` |
 
@@ -374,6 +374,110 @@ modal app stop halo-inline-calc-rtxpro6000            # stop everything in that 
 
 For a `modal run` session, use its `ap-...` ID from `modal app list` with `modal app logs` / `modal app stop`.
 
+## Other models (gpt-oss-20b, Gemma 4)
+
+The same pipeline runs on three more models. MiMo stays the default, and its prompts, sampling, stop tokens,
+step keys, result files and fingerprints are unchanged. `test_multi_model_plan.py` and `test_eval_fingerprints.py`
+check this against the values recorded before the change. Each model runs in its own chat format
+(`model_formats.py`):
+
+- gpt-oss uses harmony: the analysis channel holds the reasoning, the final channel the answer.
+- Gemma 4 uses the thought channel inside the model turn.
+
+The calculator trigger and the grader read a `<think>R</think>C` view mapped from those markers, so they fire and
+grade exactly as for MiMo: only inside the reasoning, one `<answer>` after it.
+
+| `--model-family` | base model | budget | batch (RTX PRO 6000) | sampling (T / top-p / top-k) | SFT GPU | SFT data | published as |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `mimo` (default) | XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B | 30k | 32 | 0.6 / 0.95 / 20 | RTX PRO 6000 | `<hf-user>/inline-calc-sft` | `inline-calc-mimo-9b-<tag>` |
+| `gpt-oss` | openai/gpt-oss-20b | 30k | 16 | 1.0 / 1.0 / none | B200 | `<hf-user>/inline-calc-sft-gptoss` | `inline-calc-gptoss-20b-<tag>` |
+| `gemma` | google/gemma-4-26B-A4B-it | 8k | 10 | 1.0 / 0.95 / 64 | RTX PRO 6000 | `<hf-user>/inline-calc-sft-gemma4` | `inline-calc-gemma4-26b-<tag>` |
+| `gemma-e4b` | google/gemma-4-E4B-it | 30k | 24 | 1.0 / 0.95 / 64 | RTX PRO 6000 | `<hf-user>/inline-calc-sft-gemma4` (shared) | `inline-calc-gemma4-e4b-<tag>` |
+
+Sampling follows each release: the gpt-oss model card, and Gemma's `generation_config.json`.
+
+**Batch sizes** are estimates from the KV cache per sequence. The rule keeps the cache at about half of the memory
+left after the weights and about 6 GB of working memory, as MiMo's measured 32 does. The arithmetic is in
+`model_formats.py`:
+
+| model | KV cache per token | per sequence at the budget | weights | batch |
+| --- | --- | --- | --- | --- |
+| gpt-oss-20b | 48 KiB | ~1.5 GB | ~42 GB | 16 |
+| Gemma 4 26B-A4B | 220 KiB | ~1.8 GB at 8k | ~52 GB | 10 |
+| Gemma 4 E4B | 56 KiB (only 24 of 42 layers hold a cache; the rest are KV-shared) | ~1.7 GB | 16 GB | 24 |
+
+For the E4B, 24 slots come to about 64 GB of 96 GB. This is above the half-of-free rule (which gives 21) but
+leaves about 32 GB free.
+
+`--batch-size` overrides any of these. Batch size is not part of the result fingerprint.
+
+```bash
+F=gpt-oss   # or gemma, gemma-e4b
+python projects/inline_calc/run_modal.py launch --model-family $F --stage smoke
+python projects/inline_calc/run_modal.py launch --model-family $F --stage calib --calib-per-tier 10
+python projects/inline_calc/run_modal.py launch --model-family $F --stage data --hf-user Johndo3
+python projects/inline_calc/run_modal.py launch --model-family $F --stage sft-trial
+python projects/inline_calc/run_modal.py launch --model-family $F --stage sft
+python projects/inline_calc/run_modal.py launch --model-family $F --stage quickeval --model-tag sft --quick-per-tier 15
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sft --eval-base-seeds 1
+python projects/inline_calc/run_modal.py launch --model-family $F --stage publish --model-tag sft --hf-user Johndo3
+# locally, any family:
+python projects/inline_calc/eval_inline_calc.py --model-family gemma --model google/gemma-4-26B-A4B-it --calc on
+```
+
+**Naming.** A family's step keys, result files and checkpoints carry its prefix:
+
+- step keys: `gptoss-sft`;
+- result files: `gptoss_final_s0_sft_on.json`;
+- checkpoints: `checkpoints/gptoss-sft-merged`.
+
+Its step configs also carry the family, so nothing collides with MiMo's markers.
+
+**Data.** The `data` stage runs `generate_dataset.py` unchanged, then `render_sft_data.py` into
+`data-gptoss/` or `data-gemma4/`. Both Gemma sizes share the rows and the dataset, because they use the same
+template and the same messages.
+
+**Stages.** `gpucheck`, `grpo` and `all` are MiMo-only. So is `--dump-offline-grpo`.
+
+**Recipes.** The three recipes are `sft_gptoss_20b.yaml`, `sft_gemma4_26b.yaml` and `sft_gemma4_e4b.yaml`. All use
+LoRA r64, the same steps and learning rate as MiMo, and 4k rows.
+
+- **gpt-oss.** LoRA on attention, with live frozen sinks (`reset_sinks: false`).
+  - It needs FA4 for training, which does not run on the RTX PRO 6000. Its `sft` and `sft-trial` steps
+    therefore run on one B200; evaluation runs eager on the RTX PRO 6000.
+  - The recipe adds `<|end|>` as a training-only terminator. Without it, Halo's completion mask would drop the
+    analysis turn.
+  - `run_modal.py` writes the hub eos ids back into the merged checkpoint.
+  - Prompts use Halo's harmony template with a fixed date (`chat_templates/`), so training and evaluation see the
+    same prompt.
+- **Gemma 26B-A4B.** LoRA on attention, sdpa.
+- **Gemma E4B.** Dense, plain single-GPU training. LoRA on the text tower's attention and MLP (a module regex);
+  the vision and audio towers stay frozen.
+
+**Cost (estimates, not measured).** Each covers smoke, calib, data, sft-trial, sft, quickeval and eval with one
+base seed, at Modal list prices:
+
+| model | estimate | note |
+| --- | --- | --- |
+| gpt-oss-20b | ~$60-80 | |
+| Gemma 4 26B-A4B | ~$50-80 | at the 8k budget |
+| Gemma 4 E4B | ~$30-50 | |
+
+Run `smoke` and `calib` first: decode speed of these models on the RTX PRO 6000 has not been measured.
+
+**Not yet verified on a GPU:**
+
+- real-weight loading (gpt-oss MXFP4 dequantisation, the Gemma 4 vision/audio towers);
+- the B200 training path;
+- the batch sizes above.
+
+On the first load of a model, read rank 0's `LOAD REPORT` (agent-docs/models/adding-a-model.md).
+
+What the CPU tests do cover:
+
+- generation parity with stock `generate` on tiny random gpt-oss, Gemma 4 MoE and Gemma 4 KV-shared models;
+- the SFT loss mask, under Halo's own collator and the real tokenizers.
+
 ## Tests (CPU, no GPU, no model download except the chat template)
 
 ```bash
@@ -389,6 +493,11 @@ python3 test_gpu_selfcheck.py              # gpucheck report logic: divergence r
 python3 test_ood_eval.py          # rephrased set (no shared templates, gold verified, test split only), GSM8K parsing
 python3 test_train_phrasing.py   # training wordings: values kept, disjoint from OOD layouts, deterministic, ~30% original
 python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order, gpucheck hold plan
+python3 test_model_formats.py     # other models: marker mapping, calculator zones and grading on native output, rows
+python3 test_model_formats_torch.py  # with torch: tiny gpt-oss / Gemma 4 (MoE, KV-shared) generation parity
+python3 test_sft_native_torch.py  # with torch + Halo: native rows, prompts and the SFT loss mask (tokenizer files only)
+python3 test_eval_fingerprints.py # with torch: MiMo evaluator fingerprints unchanged
+python3 test_multi_model_plan.py  # with `modal`: MiMo plan fingerprints unchanged; other families' plans
 ```
 
 ## Known limitations
