@@ -39,6 +39,11 @@ Run from the repository root (README.md: resuming, monitoring), with the Python 
     python projects/inline_calc/run_modal.py launch --stage publish --model-tag sft --hf-user Johndo3
     python projects/inline_calc/run_modal.py launch --stage eval --model-tag grpo-r1   # after an optional GRPO round
     python projects/inline_calc/run_modal.py launch --stage all --hf-user Johndo3
+Other models (model_formats.py): add `--model-family gpt-oss|gemma|gemma-e4b` to data, sft-trial, sft, smoke, calib,
+quickeval, eval, ood and publish (no gpucheck, GRPO or `all`). Their steps, files and checkpoints carry the family's
+prefix (`gptoss-sft`, `gptoss_final_s0_sft_on.json`, checkpoints/gptoss-sft-merged, data-gptoss/), and their step
+configs the family, so no MiMo step, marker or file changes. The gpt-oss SFT steps run on a B200 (FA4 for its live
+attention sinks); every other step on INLINE_CALC_GPU.
     python projects/inline_calc/run_modal.py status fc-XXXX     # running / finished / failed, plus held step locks
     python projects/inline_calc/run_modal.py cancel fc-XXXX     # cancel its GPU call, then the chain, then free locks
 Interactive, tied to this machine's session (same flags):
@@ -79,6 +84,7 @@ from run_state import (  # noqa: E402
 )
 from eval_loop import EVAL_PROTOCOL  # noqa: E402 - pure Python; on PYTHONPATH in the image
 from graft_common import DEFAULT_CALC_REPEAT_LIMIT  # noqa: E402
+from model_formats import ModelFormat, get_format, restore_export_eos  # noqa: E402 - pure Python
 
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
 REPO = "/workspace"  # the Halo checkout inside the image
@@ -103,6 +109,9 @@ GPU_TAG = re.sub(r"[^a-z0-9]+", "", GPU.lower()) + "_"  # smoke files and marker
 # generate() keeps logits for the last position only, so prefill adds no [B, prompt_len, vocab] tensor.
 BATCH_SIZE: Dict[str, int] = {"B200": 75, "H200": 48, "RTX-PRO-6000": 32, "H100": 24, "A100-80GB": 24}
 DEFAULT_BATCH_SIZE = 16  # any other GPU type
+# SFT GPU of a family whose training needs FA4 (gpt-oss: live attention sinks under LoRA; model_formats.train_gpu).
+# The MiMo steps never use it.
+TRAIN_GPU_B200 = "B200"
 
 # Per-step wall-clock bounds in minutes; a step that hits one resumes on the next run. Estimates, not measured.
 TIMEOUT_MIN: Dict[str, int] = {
@@ -234,11 +243,31 @@ def _render_config(src_name: str, dst: str, dataset: str) -> str:
     return dst
 
 
-def _model_dir(tag: str) -> str:
+def _fmt(cfg: Dict[str, Any]) -> ModelFormat:
+    """The model family of a step (MiMo when its config names none, as every MiMo step config)."""
+    return get_format(cfg.get("model_family") or "mimo")
+
+
+def _named(fmt: ModelFormat, name: str) -> str:
+    """A checkpoint or config name for `fmt`: MiMo's names unchanged, others prefixed (`gptoss-sft`)."""
+    return name if fmt.is_mimo else f"{fmt.key_prefix}-{name}"
+
+
+def _data_dir(fmt: ModelFormat) -> str:
+    return DATA if fmt.is_mimo else f"{DATA}-{fmt.data_key}"
+
+
+def _sft_rows(fmt: ModelFormat) -> str:
+    """The SFT rows a family trains on: generate_dataset.py's for MiMo, render_sft_data.py's native ones else."""
+    return SFT_DATA if fmt.is_mimo else f"{_data_dir(fmt)}/sft_train.{fmt.data_key}.jsonl"
+
+
+def _model_dir(tag: str, family: str = "mimo") -> str:
     """`base` -> the hub model; `sft` / `sft-trial` / `grpo-r<N>` -> the merged checkpoint on the volume."""
+    fmt = get_format(family)
     if tag == "base":
-        return BASE_MODEL
-    return f"{CKPT}/{tag}-merged"
+        return BASE_MODEL if fmt.is_mimo else fmt.base_model
+    return f"{CKPT}/{_named(fmt, tag)}-merged"
 
 
 def _prepare_train_dir(out_dir: str) -> None:
@@ -316,13 +345,18 @@ def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_rep
 
 @app.function(image=image, cpu=4.0, volumes={VOL: volume}, timeout=TIMEOUT_MIN["data"] * 60)
 def prep_data(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
-    """CPU only: generate the splits and SFT rows (deterministic, so a rerun rewrites identical files)."""
+    """CPU only: generate the splits and SFT rows (deterministic, so a rerun rewrites identical files). For another
+    model family (`data_key` in the config) into its own directory, then its native SFT rows (render_sft_data.py)."""
     _ensure_dirs()
     fp = _begin(key, cfg, force)
     if fp is None:
         return
-    _run(["python", f"{PROJECT}/generate_dataset.py", "--out", DATA, "--n-train", str(cfg["n_train"]),
+    out = DATA if "data_key" not in cfg else f"{DATA}-{cfg['data_key']}"
+    _run(["python", f"{PROJECT}/generate_dataset.py", "--out", out, "--n-train", str(cfg["n_train"]),
           "--n-val", str(cfg["n_val"]), "--n-test", str(cfg["n_test"])], opts)
+    if "data_key" in cfg:
+        _run(["python", f"{PROJECT}/render_sft_data.py", "--model-family", cfg["render_family"], "--data-dir", out],
+             opts)
     _finish(key, cfg, fp)
 
 
@@ -337,7 +371,11 @@ def upload_file(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]
     _finish(key, cfg, fp, local_sha=_file_sha(cfg["local"]))
 
 
-def _batch_size(opts: Dict[str, Any]) -> int:
+def _batch_size(opts: Dict[str, Any], fmt: Optional[ModelFormat] = None) -> int:
+    """`--batch-size`, else MiMo's per-GPU table, else the family's RTX PRO 6000 estimate (model_formats.py; pass
+    `--batch-size` for another GPU type)."""
+    if fmt is not None and not fmt.is_mimo:
+        return int(opts.get("batch_size") or 0) or fmt.batch_size_rtx6000
     return int(opts.get("batch_size") or 0) or BATCH_SIZE.get(GPU, DEFAULT_BATCH_SIZE)
 
 
@@ -346,14 +384,16 @@ def _eval_arm(arm: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> Optiona
 
     The arm appends per-problem rows to its JSONL as they finish and resumes from it on a rerun."""
     key, cfg = arm["key"], arm["cfg"]
+    fmt = _fmt(cfg)
     stem = f"{EVALS}/{arm['stem']}"
     fp = _begin(key, cfg, force)
     if fp is not None:
-        cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", _model_dir(cfg["model_tag"]),
+        cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", _model_dir(cfg["model_tag"], fmt.family),
+               *([] if fmt.is_mimo else ["--model-family", fmt.family]),
                "--calc", cfg["calc"], "--seeds", *[str(s) for s in cfg["seeds"]],
                *_calc_guard_args(cfg),
                "--max-new-tokens", str(cfg["max_new_tokens"]),
-               "--batch-size", str(_batch_size(opts)),
+               "--batch-size", str(_batch_size(opts, fmt)),
                "--out-json", f"{stem}.json", "--out-preds", f"{stem}.jsonl"]
         if cfg.get("test_set"):  # OOD set: `limit` is its size (per tier for rephrased, total for gsm8k)
             cmd += ["--test-set", cfg["test_set"], "--ood-limit", str(cfg["limit"])]
@@ -380,16 +420,34 @@ def eval_arms(arms: List[Dict[str, Any]], force: bool, opts: Dict[str, Any]) -> 
 @app.function(image=image, gpu=GPU, volumes={VOL: volume}, timeout=TIMEOUT_MIN["sft"] * 60)
 def train_sft(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
     """SFT on the generated rows (local copy of the published dataset), then merge into a full checkpoint."""
+    _train_sft(key, cfg, force, opts)
+
+
+@app.function(image=image, gpu=TRAIN_GPU_B200, volumes={VOL: volume}, timeout=TIMEOUT_MIN["sft"] * 60)
+def train_sft_b200(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """`train_sft` on a B200, for a family whose training needs FA4 (gpt-oss)."""
+    _train_sft(key, cfg, force, opts)
+
+
+def _restore_eos(merged: str, fmt: ModelFormat) -> None:
+    changed = restore_export_eos(Path(merged), fmt)
+    if changed:
+        print(f"[merge] restored the exported eos ids in {changed} of {merged}", flush=True)
+
+
+def _train_sft(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    fmt = _fmt(cfg)
     _ensure_dirs()
-    lora, merged = f"{CKPT}/sft-lora", _model_dir("sft")
+    lora, merged = f"{CKPT}/{_named(fmt, 'sft')}-lora", _model_dir("sft", fmt.family)
     if force:
         clear_stage(Path(MARKERS), f"{key}.train")
         _wipe(lora, merged)
     fp = _begin(key, cfg, force)
     if fp is None:
         return
-    sft_cfg = _render_config("sft_mimo_9b.yaml", f"{CONFIGS}/sft.yaml", f"{DATA}/sft_train.jsonl")
+    sft_cfg = _render_config(fmt.sft_yaml, f"{CONFIGS}/{_named(fmt, 'sft')}.yaml", _sft_rows(fmt))
     _train_and_merge(key, cfg, fp, ["python", "scripts/training/sft.py", sft_cfg], lora, merged, opts)
+    _restore_eos(merged, fmt)
     _finish(key, cfg, fp)
 
 
@@ -404,12 +462,25 @@ def train_sft_trial(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, 
     markers, merge through the same path as `sft`, then a mini eval of the merged model (both calculator arms).
     Exercises checkpoint save/resume and the merge before the full run; it never touches the `sft` outputs. The
     DONE marker records the steps reached, the checkpoints left, the train loss and the eval summary."""
+    _train_sft_trial(key, cfg, force, opts)
+
+
+@app.function(image=image, gpu=TRAIN_GPU_B200, volumes={VOL: volume}, timeout=TIMEOUT_MIN["sft-trial"] * 60)
+def train_sft_trial_b200(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """`train_sft_trial` on a B200 (gpt-oss: FA4 for training; its mini eval runs eager on the same GPU)."""
+    _train_sft_trial(key, cfg, force, opts)
+
+
+def _train_sft_trial(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    fmt = _fmt(cfg)
+    rows = _sft_rows(fmt)
     _ensure_dirs()
-    _require_done("data", cfg["data"], "sft-trial needs the SFT rows of the data stage")
-    if not Path(SFT_DATA).is_file():
-        raise RuntimeError(f"sft-trial: {SFT_DATA} is missing although the data stage is marked done; rerun "
+    data_key = "data" if fmt.is_mimo else f"data-{fmt.data_key}"
+    _require_done(data_key, cfg["data"], "sft-trial needs the SFT rows of the data stage")
+    if not Path(rows).is_file():
+        raise RuntimeError(f"sft-trial: {rows} is missing although the data stage is marked done; rerun "
                            f"`--stage data --force`.")
-    lora, merged = f"{CKPT}/sft-trial-lora", _model_dir("sft-trial")
+    lora, merged = f"{CKPT}/{_named(fmt, 'sft-trial')}-lora", _model_dir("sft-trial", fmt.family)
     arms = cfg["eval_arms"]
     if force:
         for k in (f"{key}.train", *[a["key"] for a in arms]):
@@ -418,10 +489,11 @@ def train_sft_trial(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, 
     fp = _begin(key, cfg, force)
     if fp is None:
         return
-    trial_cfg = _render_config("sft_mimo_9b.yaml", f"{CONFIGS}/sft_trial.yaml", SFT_DATA)
+    trial_cfg = _render_config(fmt.sft_yaml, f"{CONFIGS}/{_named(fmt, 'sft_trial')}.yaml", rows)
     cmd = ["python", "scripts/training/sft.py", trial_cfg, f"--max_steps={cfg['max_steps']}",
            f"--save_steps={cfg['save_steps']}"]
     adapter_dir = _train_and_merge(key, cfg, fp, cmd, lora, merged, opts)
+    _restore_eos(merged, fmt)
     train = {**summarize_training_dir(lora), "merged_adapter": Path(adapter_dir).name,
              "max_steps_requested": cfg["max_steps"]}
     print(f"[sft-trial] training: {json.dumps(train)}", flush=True)
@@ -479,21 +551,25 @@ def grpo_train(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any])
 @app.function(image=image, cpu=4.0, memory=65536, volumes={VOL: volume}, secrets=[hf_secret],
               timeout=TIMEOUT_MIN["publish"] * 60)
 def publish(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
-    """Upload a merged checkpoint (with the base tokenizer and chat template) as <hf_user>/inline-calc-mimo-9b-<tag>."""
+    """Upload a merged checkpoint (with the base tokenizer and chat template) as <hf_user>/inline-calc-mimo-9b-<tag>
+    (other families: <hf_user>/<hf_model_prefix>-<tag>, e.g. inline-calc-gptoss-20b-sft)."""
     from transformers import AutoTokenizer  # noqa: PLC0415 - only in the image
 
+    fmt = _fmt(cfg)
     _ensure_dirs()
     fp = _begin(key, cfg, force)
     if fp is None:
         return
-    model_dir = _model_dir(cfg["model_tag"])
+    model_dir = _model_dir(cfg["model_tag"], fmt.family)
     if not Path(model_dir).exists():
         raise RuntimeError(f"Missing {model_dir}")
     if not (Path(model_dir) / "tokenizer_config.json").exists():
-        AutoTokenizer.from_pretrained(BASE_MODEL).save_pretrained(model_dir)
-    _upload(model_dir, f"{cfg['hf_user']}/inline-calc-mimo-9b-{cfg['model_tag']}", "model", cfg["private"])
+        AutoTokenizer.from_pretrained(BASE_MODEL if fmt.is_mimo else fmt.base_model).save_pretrained(model_dir)
+    _upload(model_dir, f"{cfg['hf_user']}/{fmt.hf_model_prefix}-{cfg['model_tag']}", "model", cfg["private"])
     tag = cfg["model_tag"]
-    print(json.dumps({p.name: json.loads(p.read_text()).get("accuracy") for p in Path(EVALS).glob(f"{tag}_*.json")}))
+    pre = "" if fmt.is_mimo else f"{fmt.key_prefix}_"
+    print(json.dumps({p.name: json.loads(p.read_text()).get("accuracy")
+                      for p in Path(EVALS).glob(f"{pre}{tag}_*.json")}))
     _finish(key, cfg, fp)
 
 
@@ -590,15 +666,23 @@ def _calc_guard_args(cfg: Dict[str, Any]) -> List[str]:
     return [] if limit is None else ["--calc-repeat-limit", str(limit)]
 
 
+def _family_cfg(fmt: ModelFormat, formats_sha: str) -> Dict[str, Any]:
+    """Step-config fields of a non-MiMo family (none for MiMo, so its fingerprints stay as they were)."""
+    return {} if fmt.is_mimo else {"model_family": fmt.family, "formats_sha": formats_sha}
+
+
 def _eval_step(model_tag: str, calcs: List[str], seeds: List[int], limit: int, max_new_tokens: int, bench_sha: str,
-               prefix: str = "", kind: str = "eval", test_set: str = "geo", ood_sha: str = "") -> Dict[str, Any]:
+               prefix: str = "", kind: str = "eval", test_set: str = "geo", ood_sha: str = "",
+               fmt: Optional[ModelFormat] = None, formats_sha: str = "") -> Dict[str, Any]:
     # A geo step's config has no test-set fields, so its fingerprint (and existing DONE markers) stay as they were.
     ood = {"test_set": test_set, "ood_sha": ood_sha} if test_set != "geo" else {}
+    fmt = fmt or get_format("mimo")
+    fam = _family_cfg(fmt, formats_sha)
     arms = []
     for calc in calcs:
         cfg = {"model_tag": model_tag, "calc": calc, "seeds": seeds, "limit": limit, "max_new_tokens": max_new_tokens,
-               "bench_sha": bench_sha, **_protocol_cfg(calc), **ood}
-        stem = f"{prefix}{model_tag}_{calc}"
+               "bench_sha": bench_sha, **_protocol_cfg(calc), **ood, **fam}
+        stem = f"{'' if fmt.is_mimo else fmt.key_prefix + '_'}{prefix}{model_tag}_{calc}"
         arms.append({"key": f"{kind}-{stem}", "cfg": cfg, "stem": stem})
     return {"fn": "eval_arms", "kind": kind, "arms": arms}
 
@@ -609,17 +693,35 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     hold_min = float(p.get("hold_min") or 0)
     if hold_min < 0 or (hold_min and stage != "gpucheck"):
         raise SystemExit("--hold-min applies to --stage gpucheck only, and must be >= 0")
+    try:
+        fmt = get_format(p.get("model_family"))
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    if not fmt.is_mimo and stage in ("gpucheck", "grpo", "all"):
+        raise SystemExit(f"--stage {stage} is implemented for --model-family mimo only")
+    fam = _family_cfg(fmt, p.get("formats_sha", ""))
+    kp = "" if fmt.is_mimo else f"{fmt.key_prefix}-"  # step-key prefix of a non-MiMo family
+    budget = fmt.max_new_tokens  # MiMo: 30000, as before
     # The generator digests make a finished data or eval step stale (refused, rerun with --force) when the
     # benchmark changes, instead of being skipped as done with problems from an older benchmark.
     # phrasing_sha: the training prompt wordings (train_phrasing.py) of the SFT rows and of the rollout prompts.
     data_cfg = {"n_train": 1200, "n_val": 150, "n_test": 150, "bench_sha": p["bench_sha"], "gen_sha": p["gen_sha"],
                 "phrasing_sha": p["phrasing_sha"]}
-    data = [{"fn": "prep_data", "kind": "data", "key": "data", "cfg": data_cfg}]
+    data_key = "data"
+    if not fmt.is_mimo:  # native rows of the family's data_key (shared by the Gemma 4 sizes): own dir, key and config
+        data_cfg = {**data_cfg, "data_key": fmt.data_key, "render_family": "gpt-oss" if fmt.data_key == "gptoss"
+                    else "gemma", "render_sha": p.get("render_sha", ""), "formats_sha": p.get("formats_sha", "")}
+        data_key = f"data-{fmt.data_key}"
+    data = [{"fn": "prep_data", "kind": "data", "key": data_key, "cfg": data_cfg}]
     if hf_user:
-        data.append({"fn": "upload_file", "kind": "upload", "key": f"upload-sft-data-{hf_user}",
-                     "cfg": {"local": f"{DATA}/sft_train.jsonl", "repo_id": f"{hf_user}/inline-calc-sft",
+        upload_key = f"upload-sft-data-{hf_user}" if fmt.is_mimo else f"upload-sft-data-{fmt.data_key}-{hf_user}"
+        data.append({"fn": "upload_file", "kind": "upload", "key": upload_key,
+                     "cfg": {"local": _sft_rows(fmt), "repo_id": f"{hf_user}/{fmt.hf_dataset}",
                              "path_in_repo": "data/train.jsonl", "private": private, "data": data_cfg}})
-    sft = [{"fn": "train_sft", "kind": "sft", "key": "sft", "cfg": {"data": data_cfg, "yaml_sha": p["sft_yaml_sha"]}}]
+    b200 = fmt.train_gpu == TRAIN_GPU_B200
+    sft_yaml_sha = p["sft_yaml_sha"] if fmt.is_mimo else p.get("yaml_shas", {}).get(fmt.sft_yaml, "")
+    sft = [{"fn": "train_sft_b200" if b200 else "train_sft", "kind": "sft", "key": f"{kp}sft",
+            "cfg": {"data": data_cfg, "yaml_sha": sft_yaml_sha, **fam}}]
 
     def grpo(r: int) -> List[Dict[str, Any]]:
         init_tag = "sft" if r == 1 else f"grpo-r{r - 1}"
@@ -637,7 +739,8 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
                               "rollout_cfg": roll, "yaml_sha": p["grpo_yaml_sha"]}})
         return steps
 
-    full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": 30000, "bench_sha": p["bench_sha"]}  # near the full context: no cap decides the score
+    full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": budget, "bench_sha": p["bench_sha"]}  # near the full context: no cap decides the score
+    ev = {"fmt": fmt, "formats_sha": p.get("formats_sha", "")}  # every eval step of this family
 
     def ood(tags: List[str]) -> List[Dict[str, Any]]:
         """Both calculator arms on the rephrased and GSM8K sets (ood_eval.py), one seed, full budget, per model."""
@@ -646,10 +749,11 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
             raise SystemExit("--ood-per-tier and --ood-gsm8k-n must be >= 1")
         steps = []
         for tag in dict.fromkeys(tags):
-            steps.append(_eval_step(tag, ["off", "on"], [0], n_reph, 30000, p["bench_sha"],
-                                    prefix=f"ood_rephrased_n{n_reph}_", test_set="rephrased", ood_sha=p["ood_sha"]))
-            steps.append(_eval_step(tag, ["off", "on"], [0], n_gsm, 30000, p["bench_sha"],
-                                    prefix=f"ood_gsm8k_n{n_gsm}_", test_set="gsm8k", ood_sha=p["ood_sha"]))
+            steps.append(_eval_step(tag, ["off", "on"], [0], n_reph, budget, p["bench_sha"],
+                                    prefix=f"ood_rephrased_n{n_reph}_", test_set="rephrased", ood_sha=p["ood_sha"],
+                                    **ev))
+            steps.append(_eval_step(tag, ["off", "on"], [0], n_gsm, budget, p["bench_sha"],
+                                    prefix=f"ood_gsm8k_n{n_gsm}_", test_set="gsm8k", ood_sha=p["ood_sha"], **ev))
         return steps
     if stage == "calib":
         # Difficulty calibration on the base model before any training; budget near the full context so the
@@ -657,14 +761,14 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         n = int(p["calib_per_tier"])
         if n < 1:
             raise SystemExit("--calib-per-tier must be >= 1")
-        return [_eval_step("base", ["off", "on"], [0], n, 30000, p["bench_sha"], prefix=f"calib_n{n}_{GPU_TAG}",
-                           kind="calib")]
+        return [_eval_step("base", ["off", "on"], [0], n, budget, p["bench_sha"], prefix=f"calib_n{n}_{GPU_TAG}",
+                           kind="calib", **ev)]
     if stage == "smoke":
         n = int(p["smoke_per_tier"])
         if n < 1:
             raise SystemExit("--smoke-per-tier must be >= 1")
         return [_eval_step("base", ["off", "on"], [0], n, 4096, p["bench_sha"], prefix=f"smoke_n{n}_{GPU_TAG}",
-                           kind="smoke")]
+                           kind="smoke", **ev)]
     if stage == "gpucheck":
         # Keyed by the code it checks (and the GPU type): a finished check is skipped until that code changes;
         # `--force` reruns it. The plain `lock` key keeps two checks of one GPU type from running at once.
@@ -686,11 +790,11 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         # and resume are exercised; whether step `n` itself is saved at train end shows in the DONE marker.
         save_steps = min(20, n // 2)
         arms = _eval_step("sft-trial", ["off", "on"], [0], 2, 8192, p["bench_sha"], prefix="sfttrial_",
-                          kind="sft-trial-eval")["arms"]
-        cfg = {"data": data_cfg, "yaml_sha": p["sft_yaml_sha"], "max_steps": n, "save_steps": save_steps,
-               "eval_arms": arms}
-        return [{"fn": "train_sft_trial", "kind": "sft-trial", "key": "sft-trial", "cfg": cfg, "arms": arms,
-                 "requires": [{"key": "data", "cfg": data_cfg}]}]
+                          kind="sft-trial-eval", **ev)["arms"]
+        cfg = {"data": data_cfg, "yaml_sha": sft_yaml_sha, "max_steps": n, "save_steps": save_steps,
+               "eval_arms": arms, **fam}
+        return [{"fn": "train_sft_trial_b200" if b200 else "train_sft_trial", "kind": "sft-trial",
+                 "key": f"{kp}sft-trial", "cfg": cfg, "arms": arms, "requires": [{"key": data_key, "cfg": data_cfg}]}]
     if stage == "grpo":
         return grpo(int(p["round_idx"]))
     if stage == "quickeval":
@@ -698,8 +802,8 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         n = int(p.get("quick_per_tier") or 0)
         if n < 1:
             raise SystemExit("--quick-per-tier must be >= 1")
-        return [_eval_step(p["model_tag"], ["off", "on"], [0], n, 30000, p["bench_sha"], prefix=f"quick_n{n}_",
-                           kind="eval")]
+        return [_eval_step(p["model_tag"], ["off", "on"], [0], n, budget, p["bench_sha"], prefix=f"quick_n{n}_",
+                           kind="eval", **ev)]
     if stage == "ood":
         return ood(["base", p["model_tag"]] if p.get("ood_base") else [p["model_tag"]])
     if stage == "eval":
@@ -707,7 +811,7 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         # instead of changing (and invalidating) a multi-seed arm. The trained model runs first: it is cheap.
         def per_seed(tag: str, n: int) -> List[Dict[str, Any]]:
             return [_eval_step(tag, ["off", "on"], [s], full["limit"], full["max_new_tokens"], full["bench_sha"],
-                               prefix=f"final_s{s}_") for s in range(n)]
+                               prefix=f"final_s{s}_", **ev) for s in range(n)]
         n_base = int(p.get("eval_base_seeds") or 3)
         if not 1 <= n_base <= 3:
             raise SystemExit("--eval-base-seeds must be 1, 2 or 3")
@@ -719,8 +823,8 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if stage == "publish":
         if not hf_user:
             raise SystemExit("--hf-user is required for publish")
-        return [{"fn": "publish", "kind": "publish", "key": f"publish-{p['model_tag']}-{hf_user}",
-                 "cfg": {"model_tag": p["model_tag"], "hf_user": hf_user, "private": private}}]
+        return [{"fn": "publish", "kind": "publish", "key": f"publish-{kp}{p['model_tag']}-{hf_user}",
+                 "cfg": {"model_tag": p["model_tag"], "hf_user": hf_user, "private": private, **fam}}]
     if stage == "all":
         return [*data, _eval_step("base", ["off", "on"], **full), *sft, *grpo(1),
                 _eval_step("grpo-r1", ["off", "on"], **full)]
@@ -732,7 +836,9 @@ STEP_FUNCTIONS = {
     "upload_file": upload_file,
     "eval_arms": eval_arms,
     "train_sft": train_sft,
+    "train_sft_b200": train_sft_b200,
     "train_sft_trial": train_sft_trial,
+    "train_sft_trial_b200": train_sft_trial_b200,
     "grpo_rollouts": grpo_rollouts,
     "grpo_train": grpo_train,
     "publish": publish,
@@ -992,7 +1098,8 @@ def orchestrate(stage: str, params: Dict[str, Any], force: bool, opts: Dict[str,
 
 
 GPUCHECK_FILES = ("gpu_selfcheck.py", "eval_inline_calc.py", "continuous_batching.py", "test_continuous_batching_torch.py",
-                  "graft_common.py", "calc_coprocessor.py", "calc_reward.py", "geo_bench.py", "run_state.py")
+                  "graft_common.py", "calc_coprocessor.py", "calc_reward.py", "geo_bench.py", "run_state.py",
+                  "model_formats.py")
 
 
 def _code_shas(project_dir: Path) -> Dict[str, str]:
@@ -1006,6 +1113,10 @@ def _code_shas(project_dir: Path) -> Dict[str, str]:
         "gen_sha": sha("generate_dataset.py"),
         "phrasing_sha": sha("train_phrasing.py"),
         "ood_sha": sha("ood_eval.py"),
+        # Other model families only (no MiMo step config reads these).
+        "formats_sha": sha("model_formats.py"),
+        "render_sha": sha("render_sft_data.py"),
+        "yaml_shas": {f.sft_yaml: sha(f.sft_yaml) for f in (get_format(n) for n in ("gpt-oss", "gemma", "gemma-e4b"))},
         # Everything the GPU self-check exercises: a change to any of it makes `--stage gpucheck` run again.
         "gpucheck_sha": hashlib.sha256("".join(sha(n) for n in GPUCHECK_FILES).encode()).hexdigest()[:16],
     }
@@ -1032,6 +1143,7 @@ def _make_args(
     ood_gsm8k_n: int = 100,  # ood (and eval with --eval-ood): GSM8K problems
     eval_ood: bool = False,  # eval only: append the ood steps for base and --model-tag
     eval_base_seeds: int = 3,  # eval only: seeds for the base model (1-3); more can be added later
+    model_family: str = "mimo",  # mimo | gpt-oss | gemma | gemma-e4b (model_formats.py)
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -1050,12 +1162,13 @@ def _make_args(
         "ood_gsm8k_n": ood_gsm8k_n,
         "eval_ood": eval_ood,
         "eval_base_seeds": eval_base_seeds,
+        "model_family": model_family,
     }
     opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
             "hold_min": hold_min}
     plan = build_plan(stage, {**params, **_code_shas(LOCAL_PROJECT_DIR)})
-    print(f"[plan] {stage} on {GPU} ({APP_NAME}): {[s.get('key') or [a['key'] for a in s['arms']] for s in plan]}",
-          flush=True)
+    print(f"[plan] {stage} ({model_family}) on {GPU} ({APP_NAME}): "
+          f"{[s.get('key') or [a['key'] for a in s['arms']] for s in plan]}", flush=True)
     return params, opts
 
 
@@ -1081,13 +1194,14 @@ def main(
     ood_gsm8k_n: int = 100,
     eval_ood: bool = False,
     eval_base_seeds: int = 3,
+    model_family: str = "mimo",
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
                               stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps,
                               quick_per_tier, ood_base, ood_per_tier, ood_gsm8k_n, eval_ood,
-                              eval_base_seeds)
+                              eval_base_seeds, model_family)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)
