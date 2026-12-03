@@ -26,6 +26,12 @@ Evaluation (the `finetune.eval_command`):
 Rollouts for offline GRPO: `--dump-offline-grpo out.jsonl --split train --num-generations 8`; add
 `--train-phrasing` to re-word the train prompts with the SFT data's training phrasings (train_phrasing.py).
 
+Other models (model_formats.py): `--model-family gpt-oss|gemma` evaluates openai/gpt-oss-20b or
+google/gemma-4-26B-A4B-it (or a merged checkpoint of one, `--model <dir>`) in its native chat format, with its
+recommended sampling, attention implementation and token budget as defaults. The completion is decoded with its special
+tokens and its reasoning markers are mapped onto the `<think>R</think>C` view the trigger and the grader read. The
+default `mimo` runs exactly as before (same prompt, sampling, stop tokens and result fingerprint).
+
 Out-of-distribution sets (ood_eval.py): `--test-set rephrased` (geo_bench test problems in new wording) or
 `--test-set gsm8k` (a fixed GSM8K test subset from the Hub), sized by `--ood-limit`; the default `geo` is the
 benchmark as above.
@@ -60,6 +66,7 @@ from graft_common import (
     build_completion_loss_mask,
     build_eval_records,
 )
+from model_formats import FAMILIES, ModelFormat, get_format, native_eos_ids, token_id
 from ood_eval import DEFAULT_OOD_LIMIT, TEST_SETS, build_ood_records, ood_run_config
 from train_phrasing import phrasing_sha
 
@@ -71,8 +78,11 @@ THINK_CLOSE = "</think>"
 # =============================================================================
 
 
-def load_model_and_tokenizer(model_id: str, tokenizer_id: str) -> Tuple[Any, Any, torch.device]:
-    """Load a full (merged) checkpoint with the class Halo trains it as, and fail on missing weights."""
+def load_model_and_tokenizer(
+    model_id: str, tokenizer_id: str, fmt: Optional[ModelFormat] = None
+) -> Tuple[Any, Any, torch.device]:
+    """Load a full (merged) checkpoint with the class Halo trains it as, and fail on missing weights. A non-MiMo
+    format pins its attention implementation (gpt-oss eager: its attention sinks; Gemma 4 sdpa: head_dim 512)."""
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_id)
@@ -83,7 +93,9 @@ def load_model_and_tokenizer(model_id: str, tokenizer_id: str) -> Tuple[Any, Any
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     attn_impl = "sdpa"
-    if device.type == "cuda":
+    if fmt is not None and fmt.attn_implementation is not None:
+        attn_impl = fmt.attn_implementation
+    elif device.type == "cuda":
         try:
             import flash_attn  # noqa: F401
 
@@ -116,9 +128,18 @@ def load_model_and_tokenizer(model_id: str, tokenizer_id: str) -> Tuple[Any, Any
     return model, tokenizer, device
 
 
-def render_generation_prompt(tokenizer: Any, prompt_text: str) -> str:
+def render_generation_prompt(tokenizer: Any, prompt_text: str, fmt: Optional[ModelFormat] = None) -> str:
     """The chat template's generation prompt (thinking on). For MiMo this ends in `<|im_start|>assistant\\n`
-    and the model itself opens `<think>`."""
+    and the model itself opens `<think>`. A non-MiMo format renders with its own template file (the one its SFT rows
+    are rendered with): gpt-oss ends in `<|start|>assistant`, Gemma 4 in `<|turn>model\\n` after a system turn
+    holding `<|think|>`."""
+    if fmt is not None and not fmt.is_mimo:
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt_text}],
+            tokenize=False,
+            add_generation_prompt=True,
+            **fmt.generation_template_kwargs(),
+        )
     return tokenizer.apply_chat_template(
         [{"role": "user", "content": prompt_text}],
         tokenize=False,
@@ -138,7 +159,9 @@ def build_eq_token_set(tokenizer: Any) -> Set[int]:
     return eq_ids
 
 
-def eos_token_ids(tokenizer: Any, model: Any) -> List[int]:
+def eos_token_ids(tokenizer: Any, model: Any, fmt: Optional[ModelFormat] = None) -> List[int]:
+    if fmt is not None and not fmt.is_mimo:
+        return native_eos_ids(fmt, tokenizer)
     ids: Set[int] = set()
     gen_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
     for src in (gen_eos, tokenizer.eos_token_id):
@@ -203,14 +226,21 @@ def _hidden_at_last_token(model: Any, tokenizer: Any, texts: Sequence[str], devi
     return torch.cat(out, dim=0)
 
 
-def fit_gate_probe(model: Any, tokenizer: Any, device: torch.device) -> Tuple[GateProbe, Dict[str, Any]]:
-    """Fit the probe on procedurally generated positives/negatives; report held-out metrics (split by problem)."""
+def fit_gate_probe(
+    model: Any, tokenizer: Any, device: torch.device, fmt: Optional[ModelFormat] = None
+) -> Tuple[GateProbe, Dict[str, Any]]:
+    """Fit the probe on procedurally generated positives/negatives; report held-out metrics (split by problem). The
+    calibration texts open with `<think>`; a non-MiMo format writes its native reasoning opener instead."""
     from gate_calibration import build_gate_calibration
 
     fit_items, ho_items = build_gate_calibration()
 
     def feats(items):
-        texts = [render_generation_prompt(tokenizer, it.prompt) + it.text for it in items]
+        if fmt is None or fmt.is_mimo:
+            texts = [render_generation_prompt(tokenizer, it.prompt) + it.text for it in items]
+        else:
+            texts = [render_generation_prompt(tokenizer, it.prompt, fmt) + fmt.native_generation_prefix(it.text)
+                     for it in items]
         labels = torch.tensor([float(it.label) for it in items])
         return _hidden_at_last_token(model, tokenizer, texts, device), labels
 
@@ -316,6 +346,13 @@ class HFRowBackend:
     steps are batched; positions count each row's real tokens. Eviction selects rows in every state and trims padding
     columns no remaining row needs. Each row samples from its own torch.Generator seeded with `Job.seed`, so its tokens
     do not depend on its batch-mates except through bf16 numerics of the batched decode forward.
+
+    Models with sliding-window layers (gpt-oss, Gemma 4) build `DynamicCache(config)` by default, whose sliding layers
+    keep only the last window of keys/values, which the left-padded row merge and the cache-length check cannot line up
+    with the mask. For a non-MiMo `fmt` each prefill therefore gets a config-less `DynamicCache()`: every layer keeps
+    the full sequence, and the sliding layers still attend only within their window through the model's sliding mask
+    (test_model_formats_torch.py: greedy tokens equal `model.generate`'s, through row merges, refills and calculator
+    injections). MiMo (`fmt` None or mimo) keeps the model's own cache.
     """
 
     def __init__(
@@ -331,6 +368,7 @@ class HFRowBackend:
         top_k: int,
         device: torch.device,
         calc_repeat_limit: Optional[int] = DEFAULT_CALC_REPEAT_LIMIT,
+        fmt: Optional[ModelFormat] = None,
     ) -> None:
         self.model = model
         self.tok = tokenizer
@@ -342,8 +380,14 @@ class HFRowBackend:
         self.top_p = top_p
         self.top_k = top_k
         self.device = device
-        think_close_id = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
-        self.think_close_id = think_close_id if isinstance(think_close_id, int) and think_close_id >= 0 else None
+        self.fmt = None if fmt is None or fmt.is_mimo else fmt
+        # Canonical-view decoding and a full-length cache for models with native reasoning markers (see class doc).
+        self.view = None if self.fmt is None else self.fmt.to_canonical
+        if self.fmt is None:
+            think_close_id = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
+            self.think_close_id = think_close_id if isinstance(think_close_id, int) and think_close_id >= 0 else None
+        else:
+            self.think_close_id = token_id(tokenizer, self.fmt.think_close_token)
         self.cache_kw = _cache_kwarg(model)
         self.cache: Any = None
         self.mask: Optional[torch.Tensor] = None
@@ -378,7 +422,8 @@ class HFRowBackend:
         if self.gate is not None:
             self.hidden["last"] = torch.cat(hidden)
         ids: List[List[int]] = [[] for _ in jobs]
-        injectors = [CalcInjector(self.tok, self.calc, self.eq_ids, self.calc_repeat_limit) for _ in jobs]
+        injectors = [CalcInjector(self.tok, self.calc, self.eq_ids, self.calc_repeat_limit, view=self.view)
+                     for _ in jobs]
         gens = [torch.Generator(device=self.device).manual_seed(j.seed) for j in jobs]
         tokens = self._choose(torch.cat(logits), ids, injectors, gens)
         if self.cache is not None:
@@ -403,7 +448,8 @@ class HFRowBackend:
     def finish(self, row: int, ended_by_eos: bool) -> Dict[str, Any]:
         ids = self.ids[row][:-1] if ended_by_eos else self.ids[row]
         self.calc_fires_done += self.injectors[row].fires
-        return build_generation_record(self.tok, ids, ended_by_eos, self.injectors[row], self.think_close_id)
+        return build_generation_record(self.tok, ids, ended_by_eos, self.injectors[row], self.think_close_id,
+                                       view=self.view)
 
     def evict(self, keep: Sequence[int]) -> None:
         self.ids = [self.ids[i] for i in keep]
@@ -435,13 +481,18 @@ class HFRowBackend:
     def _prefill(self, job: Job) -> Tuple[Any, torch.Tensor, torch.Tensor]:
         """Prefill `job` alone: its cache, its all-ones mask [1, prompt_len] and its last-position logits [1, vocab]
         (and, with a gate, its last hidden state in `self.hidden`)."""
-        enc = self.tok([render_generation_prompt(self.tok, job.prompt)], return_tensors="pt", padding=False,
+        enc = self.tok([render_generation_prompt(self.tok, job.prompt, self.fmt)], return_tensors="pt", padding=False,
                        add_special_tokens=False)
         input_ids = enc["input_ids"].to(self.device)
         mask = torch.ones_like(input_ids)
         positions = torch.arange(input_ids.shape[1], device=self.device).unsqueeze(0)
+        extra: Dict[str, Any] = {}
+        if self.fmt is not None:
+            from transformers import DynamicCache  # noqa: PLC0415
+
+            extra[self.cache_kw] = DynamicCache()  # full-length layers, see the class docstring
         out = self.model(input_ids=input_ids, attention_mask=mask, position_ids=positions, use_cache=True,
-                         logits_to_keep=1)
+                         logits_to_keep=1, **extra)
         return _output_cache(out), mask, out.logits[:, -1, :]
 
     @staticmethod
@@ -539,10 +590,11 @@ def generate_stream(
     top_k: int,
     device: torch.device,
     calc_repeat_limit: Optional[int] = DEFAULT_CALC_REPEAT_LIMIT,
+    fmt: Optional[ModelFormat] = None,
 ) -> None:
     """Generate `jobs` with continuous batching over `slots` rows; `on_result(job, record)` as each one ends."""
     backend = HFRowBackend(model, tokenizer, calc=calc, eq_ids=eq_ids, gate=gate, temperature=temperature,
-                           top_p=top_p, top_k=top_k, device=device, calc_repeat_limit=calc_repeat_limit)
+                           top_p=top_p, top_k=top_k, device=device, calc_repeat_limit=calc_repeat_limit, fmt=fmt)
     try:
         run_continuous(jobs, backend, slots=slots, eos_ids=eos_ids, max_new_tokens=max_new_tokens,
                        on_result=on_result)
@@ -578,13 +630,25 @@ def run_config(args: argparse.Namespace, records: Sequence[Dict[str, Any]]) -> D
         **ood_run_config(args.test_set, args.ood_limit),
         # Only when on, so the fingerprints of runs on the benchmark wording stay as they were.
         **({"train_phrasing_sha": phrasing_sha()} if args.train_phrasing else {}),
+        # Only for a non-MiMo model (family and chat template digest), so MiMo fingerprints stay as they were.
+        **get_format(args.model_family).run_config_fields(),
     }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Evaluate the inline calculator graft (and dump offline GRPO rollouts).")
-    ap.add_argument("--model", default=BASE_MODEL, help="Hub id or local dir of a FULL (merged) checkpoint.")
-    ap.add_argument("--tokenizer", default=BASE_MODEL, help="Tokenizer and chat template (the same for every arm).")
+    ap.add_argument(
+        "--model-family",
+        choices=FAMILIES,
+        default="mimo",
+        help="Target model family (model_formats.py): chat format, reasoning markers, stop tokens and the defaults of "
+        "--model, --tokenizer, sampling, --max-new-tokens and --batch-size. mimo (default): "
+        f"{BASE_MODEL}; gpt-oss: openai/gpt-oss-20b; gemma: google/gemma-4-26B-A4B-it.",
+    )
+    ap.add_argument("--model", default=None,
+                    help="Hub id or local dir of a FULL (merged) checkpoint (default: the family's base model).")
+    ap.add_argument("--tokenizer", default=None,
+                    help="Tokenizer and chat template (the same for every arm; default: the family's base model).")
     ap.add_argument(
         "--calc",
         choices=("off", "on", "gate"),
@@ -625,17 +689,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help=f"Size of an OOD test set: problems per tier for rephrased, problems for gsm8k (defaults "
         f"{DEFAULT_OOD_LIMIT}).",
     )
-    ap.add_argument("--max-new-tokens", type=int, default=30000)
+    ap.add_argument("--max-new-tokens", type=int, default=None,
+                    help="Token budget (default per family: mimo 30000, gpt-oss 30000, gemma 8000).")
     ap.add_argument(
         "--batch-size",
         type=int,
-        default=32,
-        help="Decode slots (continuous batching: a finished sequence's slot is refilled). 32 fits an RTX 6000 PRO "
-        "(96 GB) at the 30k-token budget; use ~25 on 80 GB GPUs, more on larger ones.",
+        default=None,
+        help="Decode slots (continuous batching: a finished sequence's slot is refilled). Default per family, sized "
+        "for an RTX 6000 PRO (96 GB) at the family's token budget: mimo 32 (30k tokens; use ~25 on 80 GB GPUs, more "
+        "on larger ones), gpt-oss 16, gemma 10 (estimates, see model_formats.py).",
     )
-    ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
-    ap.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
-    ap.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+    ap.add_argument("--temperature", type=float, default=None,
+                    help=f"Default per family (mimo {DEFAULT_TEMPERATURE}, gpt-oss 1.0, gemma 1.0).")
+    ap.add_argument("--top-p", type=float, default=None,
+                    help=f"Default per family (mimo {DEFAULT_TOP_P}, gpt-oss 1.0, gemma 0.95).")
+    ap.add_argument("--top-k", type=int, default=None,
+                    help=f"Default per family (mimo {DEFAULT_TOP_K}, gpt-oss 0 = none, gemma 64).")
     ap.add_argument("--gate-probe", type=Path, default=None, help="Saved probe (.pt) for --calc gate; fit if absent.")
     ap.add_argument("--save-gate-probe", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)
@@ -664,6 +733,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "rollouts; not allowed on the test split, whose wording stays the benchmark's.",
     )
     args = ap.parse_args(argv)
+    fmt = get_format(args.model_family)
+    for name, default in (("model", fmt.base_model), ("tokenizer", fmt.base_model),
+                          ("max_new_tokens", fmt.max_new_tokens), ("batch_size", fmt.batch_size_rtx6000),
+                          ("temperature", fmt.temperature), ("top_p", fmt.top_p), ("top_k", fmt.top_k)):
+        if getattr(args, name) is None:
+            setattr(args, name, default)
+    if not fmt.is_mimo and args.dump_offline_grpo is not None:
+        ap.error("--dump-offline-grpo is implemented for --model-family mimo only (the GRPO rows and their loss "
+                 "masks are rendered in MiMo's chat format).")
     if args.temperature <= 0:
         ap.error("--temperature must be > 0: the seeds must sample different completions.")
     if args.seed is not None:
@@ -689,9 +767,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         records, test_set_info = build_ood_records(args.test_set, args.ood_limit)
     config = run_config(args, records)
     print(json.dumps({"config": config}), flush=True)
-    model, tokenizer, device = load_model_and_tokenizer(args.model, args.tokenizer)
+    model, tokenizer, device = load_model_and_tokenizer(args.model, args.tokenizer, fmt)
     eq_ids = build_eq_token_set(tokenizer)
-    eos_ids = eos_token_ids(tokenizer, model)
+    eos_ids = eos_token_ids(tokenizer, model, fmt)
 
     gate: Optional[GateProbe] = None
     gate_metrics: Dict[str, Any] = {}
@@ -703,7 +781,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             gate.eval()
             gate_metrics = dict(ckpt.get("metrics", {}))
         else:
-            gate, gate_metrics = fit_gate_probe(model, tokenizer, device)
+            gate, gate_metrics = fit_gate_probe(model, tokenizer, device, fmt)
             if args.save_gate_probe is not None:
                 args.save_gate_probe.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(
@@ -729,6 +807,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             top_k=args.top_k,
             device=device,
             calc_repeat_limit=args.calc_repeat_limit,
+            fmt=fmt,
         )
 
     if args.dump_offline_grpo is not None:

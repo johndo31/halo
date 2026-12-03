@@ -16,6 +16,7 @@ from typing import Any, Callable, Deque, Dict, Hashable, List, Mapping, Optional
 
 from calc_coprocessor import extract_and_eval_expr
 from graft_common import DEFAULT_CALC_REPEAT_LIMIT, calc_zone_allows, clamp_token_spans
+from model_formats import think_token_count
 
 # Tiers by expected generation length, longest first (base-model smoke runs: assembly and trig3d think far longer
 # than stackup), so the long sequences start early and the tail of a run is short.
@@ -64,16 +65,22 @@ class CalcInjector:
     Repeat guard: once the same normalized expression has been answered `repeat_limit` times in this sequence, the
     calculator stays silent for it (the model's own tokens go through, counted in `suppressed_repeats`). It stops
     loops where the model rewrites the same line after every injected result until the token budget.
-    `repeat_limit=None` (or 0) disables the guard."""
+    `repeat_limit=None` (or 0) disables the guard.
+
+    `view` maps the completion decoded with its special tokens to the canonical `<think>R</think>C` text the zone rule
+    reads (model_formats.ModelFormat.to_canonical, for models with native reasoning markers); None reads the decoded
+    text as it is (MiMo)."""
 
     def __init__(self, tokenizer: Any, calc: str, eq_ids: Set[int],
-                 repeat_limit: Optional[int] = DEFAULT_CALC_REPEAT_LIMIT) -> None:
+                 repeat_limit: Optional[int] = DEFAULT_CALC_REPEAT_LIMIT,
+                 view: Optional[Callable[[str], str]] = None) -> None:
         if repeat_limit is not None and repeat_limit < 0:
             raise ValueError(f"repeat_limit must be >= 0 or None, got {repeat_limit}")
         self.tok = tokenizer
         self.calc = calc
         self.eq_ids = eq_ids
         self.repeat_limit = repeat_limit or None
+        self.view = view
         self.queue: Deque[int] = deque()
         self.fires = 0
         self.gate_rejects = 0
@@ -93,6 +100,8 @@ class CalcInjector:
         if ids[-1] not in self.eq_ids:
             return None
         text = self.tok.decode(list(ids), skip_special_tokens=False)
+        if self.view is not None:
+            text = self.view(text)
         if not calc_zone_allows(text):
             return None
         stripped = text.rstrip(" ")
@@ -121,9 +130,16 @@ class CalcInjector:
 
 
 def build_generation_record(
-    tokenizer: Any, ids: Sequence[int], finished: bool, injector: CalcInjector, think_close_id: Optional[int]
+    tokenizer: Any, ids: Sequence[int], finished: bool, injector: CalcInjector, think_close_id: Optional[int],
+    view: Optional[Callable[[str], str]] = None,
 ) -> Dict[str, Any]:
-    """The per-sequence result the evaluator scores and the rollout dump renders (`ids` without the EOS)."""
+    """The per-sequence result the evaluator scores and the rollout dump renders (`ids` without the EOS).
+
+    With `view` (models with native reasoning markers) the text and the injected character spans are those of the
+    canonical view of the completion decoded with its special tokens, the native decode is kept as `native_text`, and
+    `think_tokens` counts up to the reasoning close (0 without reasoning)."""
+    if view is not None:
+        return _native_generation_record(tokenizer, ids, finished, injector, think_close_id, view)
     ids = list(ids)
     gen_len = len(ids)
     spans = clamp_token_spans(injector.spans, gen_len)
@@ -149,6 +165,36 @@ def build_generation_record(
         "injected_token_spans": spans,
         "injected_char_spans": injected_char_spans,
         "injected_text": list(injector.injected_text),
+    }
+
+
+def _native_generation_record(
+    tokenizer: Any, ids: Sequence[int], finished: bool, injector: CalcInjector, think_close_id: Optional[int],
+    view: Callable[[str], str],
+) -> Dict[str, Any]:
+    ids = list(ids)
+    gen_len = len(ids)
+    spans = clamp_token_spans(injector.spans, gen_len)
+    injected = sum(e - s for s, e in spans)
+
+    def canonical(part: Sequence[int]) -> str:
+        return view(tokenizer.decode(list(part), skip_special_tokens=False))
+
+    text = canonical(ids)
+    return {
+        "text": text,
+        "finished": finished,
+        "gen_tokens": gen_len,
+        "injected_tokens": injected,
+        "sampled_tokens": gen_len - injected,
+        "think_tokens": think_token_count(ids, think_close_id, text),
+        "calc_fires": injector.fires,
+        "gate_rejects": injector.gate_rejects,
+        "calc_suppressed_repeats": injector.suppressed_repeats,
+        "injected_token_spans": spans,
+        "injected_char_spans": [[len(canonical(ids[:s])), len(canonical(ids[:e]))] for s, e in spans],
+        "injected_text": list(injector.injected_text),
+        "native_text": tokenizer.decode(ids, skip_special_tokens=False),
     }
 
 
