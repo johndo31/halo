@@ -46,6 +46,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import torch
 import torch.nn.functional as F
 
+from calc_coprocessor import CALC_SEMANTICS
 from calc_reward import completion_message, score_completion
 from continuous_batching import CalcInjector, Job, build_generation_record, run_continuous
 from eval_loop import EVAL_PROTOCOL, records_digest, run_eval, run_rollouts
@@ -565,6 +566,8 @@ def run_config(args: argparse.Namespace, records: Sequence[Dict[str, Any]]) -> D
         "calc": args.calc,
         # The repeat guard changes calc-on generations; off-arm rows do not depend on it.
         "calc_repeat_limit": args.calc_repeat_limit if args.calc != "off" else None,
+        # Calculator semantics (degree-sign angles): only for calculator arms, so off-arm fingerprints stay as they were.
+        **({"calc_semantics": CALC_SEMANTICS} if args.calc != "off" else {}),
         "gate_probe": str(args.gate_probe) if args.gate_probe else None,
         "split": args.split,
         "per_tier": args.per_tier,

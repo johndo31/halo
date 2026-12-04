@@ -22,8 +22,10 @@ Cost safety and restartability:
   minutes and at the end of each command, training resumes from its newest complete checkpoint, and every
   step writes a DONE marker with its config fingerprint. Rerunning a command resumes where it stopped; a
   finished step is a no-op unless `--force`; a changed config is refused instead of mixed. Eval and rollout
-  configs carry the eval protocol (eval_loop.EVAL_PROTOCOL) and the calculator repeat guard, so a step finished
-  under an older protocol is refused (rerun it with `--force`), never skipped as done.
+  configs carry the eval protocol (eval_loop.EVAL_PROTOCOL) and, for calculator arms, the repeat guard and the
+  calculator semantics (calc_coprocessor.CALC_SEMANTICS), so a step finished under an older protocol or calculator is
+  refused (rerun it with `--force`), never skipped as done. Calculator-off arms never call the calculator and do not
+  record its semantics: a calculator change leaves them done.
 
 Run from the repository root (README.md: resuming, monitoring), with the Python that has `modal` installed:
     modal deploy projects/inline_calc/run_modal.py              # after every code change; bakes in INLINE_CALC_GPU
@@ -78,6 +80,7 @@ from run_state import (  # noqa: E402
     summarize_training_dir,
 )
 from eval_loop import EVAL_PROTOCOL  # noqa: E402 - pure Python; on PYTHONPATH in the image
+from calc_coprocessor import CALC_SEMANTICS  # noqa: E402 - pure Python; on PYTHONPATH in the image
 from graft_common import DEFAULT_CALC_REPEAT_LIMIT  # noqa: E402
 
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
@@ -575,13 +578,16 @@ def _gpucheck_step(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, A
 
 def _protocol_cfg(calc: str, repeat_limit: int = DEFAULT_CALC_REPEAT_LIMIT) -> Dict[str, Any]:
     """What decides an eval or rollout row besides the step's own settings: the eval protocol and, for a calculator
-    arm, the repeat guard (off-arm rows do not depend on it, as in eval_inline_calc.run_config). Part of the step
-    config, so a DONE marker written under another protocol or guard no longer matches: the step is refused
-    (rerun with `--force`) instead of being skipped as done."""
+    arm, the repeat guard and the calculator semantics (off-arm rows depend on neither, as in
+    eval_inline_calc.run_config). Part of the step config, so a DONE marker written under another protocol, guard or
+    calculator no longer matches: the step is refused (rerun with `--force`) instead of being skipped as done.
+    `calc_semantics` is added only for calculator arms (no key at all when off), so off-arm configs and their DONE
+    markers are unchanged by a calculator change."""
     on = calc != "off"
     return {"eval_protocol": EVAL_PROTOCOL,
             "calc_repeat_guard": (repeat_limit > 0) if on else None,
-            "calc_repeat_limit": repeat_limit if on else None}
+            "calc_repeat_limit": repeat_limit if on else None,
+            **({"calc_semantics": CALC_SEMANTICS} if on else {})}
 
 
 def _calc_guard_args(cfg: Dict[str, Any]) -> List[str]:

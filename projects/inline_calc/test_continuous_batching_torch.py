@@ -324,5 +324,24 @@ class TestHFRowBackend(unittest.TestCase):
             self.assertEqual(len(backend.step()), 2)
 
 
+@unittest.skipUnless(HAVE_TORCH, "needs torch and transformers (run in the Halo image)")
+class TestRunConfig(unittest.TestCase):
+    def test_calc_semantics_only_for_calculator_arms(self) -> None:
+        """Only calculator arms record the calculator semantics: off-arm result fingerprints are unchanged by it."""
+        import argparse  # noqa: PLC0415
+
+        from calc_coprocessor import CALC_SEMANTICS  # noqa: PLC0415
+
+        args = argparse.Namespace(dump_offline_grpo=None, model="m", tokenizer="t", calc_repeat_limit=3,
+                                  gate_probe=None, split="test", per_tier=None, limit=0, max_new_tokens=64,
+                                  temperature=0.6, top_p=0.95, top_k=20, test_set="geo", ood_limit=None,
+                                  train_phrasing=False)
+        for calc, want in (("off", None), ("on", CALC_SEMANTICS), ("gate", CALC_SEMANTICS)):
+            args.calc = calc
+            cfg = ev.run_config(args, [])
+            self.assertEqual(cfg.get("calc_semantics"), want, calc)
+            self.assertEqual("calc_semantics" in cfg, calc != "off", calc)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

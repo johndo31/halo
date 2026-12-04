@@ -26,7 +26,8 @@ def _sig(s: str) -> int:
 
 
 class TestDegreeSign(unittest.TestCase):
-    """`X°` means X*pi/180, so the base model's `cos(36.41°) =` steps fire like `cosd(36.41) =`."""
+    """`X°` makes an angle carried in degrees: the base model's `cos(36.41°) =` steps fire like `cosd(36.41) =`, and
+    angle sums like `30.90° + 20.45° =` give degrees (`51.35`), not radians (the old calculator injected `0.8962266`)."""
 
     def _inline(self, text: str):
         res = calc_coprocessor.extract_and_eval_expr(text)
@@ -45,14 +46,111 @@ class TestDegreeSign(unittest.TestCase):
                 calc_coprocessor.eval_expr_str("33.16 + 105.57*sind(44.98) + 5.83*cosd(44.98)"),
             "cos(36.41º) =": "0.8047902",  # U+00BA ordinal indicator
             "cos(36.41^\\circ) =": "0.8047902",
-            "Angle: 36.41° * 2 =": calc_coprocessor.eval_expr_str("rad(36.41) * 2"),
-            "(30+15)° * 2 =": calc_coprocessor.eval_expr_str("rad(45) * 2"),
+            "tan(30.5^{\\circ}) =": calc_coprocessor.eval_expr_str("tand(30.5)"),
+            "-sin(−12.5°) * 3 =": calc_coprocessor.eval_expr_str("-sind(-12.5) * 3"),
+            "Angle: 36.41° * 2 =": "72.82",  # angle * plain -> angle, given in degrees (was rad(36.41) * 2)
+            "(30+15)° * 2 =": "90",
         }
         for text, want in cases.items():
             self.assertIsNotNone(want, text)
             self.assertEqual(self._inline(text), want, text)
         self.assertEqual(self._inline("cos(36.41°) ="), "0.8047902")
         self.assertEqual(calc_coprocessor.eval_expr_str("sin(30°)"), "0.5")
+
+    def test_real_trace_angle_sums_give_degrees(self) -> None:
+        # Expressions the models wrote before `=` (old injection in radians -> now degrees). The sum is the same
+        # exact value as the sum without degree signs: angles are never round-tripped through radians.
+        cases = {
+            "19.53° + (-80.93°) =": ("-61.4", "19.53 + (-80.93)"),  # was -1.071632
+            "30.90° + 20.45° =": ("51.35", "30.90 + 20.45"),  # was 0.8962266
+            "108.20° + (−34.30°) =": ("73.9", "108.20 + (-34.30)"),  # unicode minus; was 1.289798
+            "49.55^\\circ + 80.18^\\circ =": ("129.73", "49.55 + 80.18"),  # was 2.264216
+            "49.55^{\\circ} + 80.18^{\\circ} =": ("129.73", "49.55 + 80.18"),
+            "49.55º + 80.18º =": ("129.73", "49.55 + 80.18"),  # U+00BA
+        }
+        for text, (want, plain) in cases.items():
+            self.assertEqual(self._inline(text), want, text)
+            self.assertEqual(calc_coprocessor.eval_expr_str(plain), want, plain)
+        # Bit-identical internal value, not just the same formatting.
+        for deg_expr, plain in (("19.53° + (-80.93°)", "19.53 + (-80.93)"), ("0.1° + 0.2°", "0.1 + 0.2"),
+                                ("sqrt(2)*1° + 1°", "sqrt(2)*1 + 1"), ("pi*1° - 3°", "pi*1 - 3")):
+            tree_d = calc_coprocessor._parse_expr_cached(deg_expr)
+            tree_p = calc_coprocessor._parse_expr_cached(plain)
+            assert tree_d is not None and tree_p is not None
+            v_d = calc_coprocessor._eval_ast_node(tree_d[1], tree_d[0], [0], 0)
+            v_p = calc_coprocessor._eval_ast_node(tree_p[1], tree_p[0], [0], 0)
+            self.assertIsInstance(v_d, calc_coprocessor._Angle)
+            self.assertEqual(v_d.deg, v_p)
+            self.assertEqual(type(v_d.deg), type(v_p))
+
+    def test_angle_rules(self) -> None:
+        cases = {
+            # angle +/- angle, unary +/-, parentheses -> angle (degrees)
+            "30° + 15° =": "45",
+            "30° - 45° =": "-15",
+            "-(30° + 15°) =": "-45",
+            "+(30°) + 15° =": "45",
+            "-30° + 15° =": "-15",
+            "((30°)) + (15°) =": "45",
+            "(30+15)° =": "45",  # degree sign on a computed value: the computation's result, in degrees
+            "2*(30+15)° =": "90",
+            # angle * plain, plain * angle, angle / plain -> angle
+            "36.41° * 2 =": "72.82",
+            "2 * 36.41° =": "72.82",
+            "90° / 4 =": "22.5",
+            "(30° + 15°) / 2 =": "22.5",
+            "(30° + 15°) * pi / pi =": "45",
+            # angle / angle -> plain ratio
+            "90° / 30° =": "3",
+            "(90° / 30°) + 1 =": "4",
+            "(90° / 30°)^2 =": "9",
+            # sin/cos/tan of an angle -> plain number, via the exact degree variants
+            "cos(30° + 30°) =": "0.5",
+            "sin(2*15°) =": "0.5",
+            "sin(90° / 3) * 2 =": "1",
+            "sin(30°) + 1 =": "1.5",
+            "cos(45° + 45°) =": "0",
+            # abs of an angle, min/max of angles only -> angle
+            "abs(-30°) + 10° =": "40",
+            "abs(10° - 40°) =": "30",
+            "min(30°, 45°) =": "30",
+            "max(30°, 45°, -60°) =": "45",
+            "min(30°, 45°) + 1° =": "31",
+        }
+        for text, want in cases.items():
+            self.assertEqual(self._inline(text), want, text)
+        self.assertEqual(calc_coprocessor.eval_expr_str("cos(30° + 30°)"), calc_coprocessor.eval_expr_str("cosd(60)"))
+        self.assertEqual(calc_coprocessor.eval_expr_str("sin(10° + 25.5°)"),
+                         calc_coprocessor.eval_expr_str("sind(35.5)"))
+
+    def test_ambiguous_angle_uses_refused(self) -> None:
+        for text in (
+            "30° + 5 =", "5 + 30° =", "30° - 5 =", "5 - 30° =",  # angle +/- plain number
+            "30° * 2° =", "(30° + 15°) * 2° =",  # angle * angle
+            "4 / 90° =",  # plain / angle
+            "30°^2 =", "30° ** 2 =", "2^30° =", "2 ** (30° / 15) =", "(30° + 15°)^2 =",  # angles in powers
+            "sqrt(30°) =", "deg(30°) =", "rad(30°) =", "sind(30°) =", "cosd(30°) =", "asin(30°) =", "atan(30°) =",
+            "atan2(30°, 1) =", "atan2d(1, 30°) =", "rot_extent(10, 5, 30°) =", "aabb_gap(1°, 2°, 3°, 4°) =",
+            "max(30°, 45) =", "min(30, 45°) =",  # min/max mixing angles and plain numbers
+            "(30°)° =", "tan(45° + 45°) =",  # degree sign on an angle; tan(90°) undefined as before
+            "30° + 5 * 2 =", "sin(30° + 5) =",  # an ambiguous part anywhere refuses the whole expression
+            "30° = ", "30° =", "-30° =", "(30)° =", "30.5° =",  # bare angles stay unit annotations
+        ):
+            self.assertIsNone(calc_coprocessor.extract_and_eval_expr(text), text)
+
+    def test_no_degree_sign_unchanged(self) -> None:
+        # The degree path only exists behind a degree sign: plain expressions keep their values and refusals.
+        for expr, want in (("19.53 + (-80.93)", "-61.4"), ("2 * pi * 15", "94.24778"), ("rad(36.41) * 2", "1.270949"),
+                           ("sind(30)", "0.5"), ("cos(1)", "0.5403023"), ("deg(1)", "57.29578"),
+                           ("rot_extent(80, 40, 30)", "89.28203"), ("min(1, 2.5)", "1")):
+            self.assertEqual(calc_coprocessor.eval_expr_str(expr), want, expr)
+        for text in ("30 =", "x + 5 =", "sqrt(-1) =", "a <= 5 ="):
+            self.assertIsNone(calc_coprocessor.extract_and_eval_expr(text), text)
+
+    def test_parametric_angle_result_in_degrees(self) -> None:
+        self.assertEqual(calc_coprocessor.eval_parametric_expr("19.53° + (-80.93°)", {}), -61.4)
+        self.assertEqual(calc_coprocessor.eval_parametric_expr("2 * (a)°", {"a": 15.0}), 30.0)  # was radians
+        self.assertIsNone(calc_coprocessor.eval_parametric_expr("(a)° + 1", {"a": 15.0}))
 
     def test_inverse_trig_unchanged(self) -> None:
         self.assertEqual(self._inline("atan2(33, 52) ="), calc_coprocessor.eval_expr_str("atan2(33, 52)"))

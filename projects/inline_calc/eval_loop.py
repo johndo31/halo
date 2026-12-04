@@ -24,6 +24,8 @@ from run_state import append_jsonl, prepare_resumable, read_jsonl_repair, trunca
 
 # Bump when generation or scoring semantics change, so old result files are not resumed into new ones.
 # v3: continuous batching, per-problem sampling generators. v4: calculator repeat guard (calc_repeat_limit).
+# Calculator changes do not bump it: calc-on configs record calc_coprocessor.CALC_SEMANTICS instead, so calc-off results
+# (which never call the calculator) stay valid.
 EVAL_PROTOCOL = "inline-calc-eval-v4"
 
 

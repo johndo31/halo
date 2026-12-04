@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
+import calc_coprocessor
 import train_phrasing
 
 try:
@@ -334,12 +335,16 @@ class ProtocolMarkerTest(unittest.TestCase):
                                  run_modal.DEFAULT_CALC_REPEAT_LIMIT if on else None)
                 self.assertEqual(a["cfg"]["calc_repeat_guard"],
                                  (run_modal.DEFAULT_CALC_REPEAT_LIMIT > 0) if on else None)
+                # Calculator semantics: recorded for calculator arms only (no key at all when off).
+                self.assertEqual(a["cfg"].get("calc_semantics", "absent"),
+                                 calc_coprocessor.CALC_SEMANTICS if on else "absent")
         (trial,) = run_modal.build_plan("sft-trial", self.BASE)
         self.assertEqual(trial["cfg"]["eval_arms"], trial["arms"])  # the trial marker changes with them
         roll = next(s for s in run_modal.build_plan("grpo", self.BASE) if s["fn"] == "grpo_rollouts")["cfg"]
         self.assertEqual((roll["eval_protocol"], roll["calc_repeat_limit"], roll["calc_repeat_guard"]),
                          (run_modal.EVAL_PROTOCOL, run_modal.DEFAULT_CALC_REPEAT_LIMIT,
                           run_modal.DEFAULT_CALC_REPEAT_LIMIT > 0))
+        self.assertEqual(roll["calc_semantics"], calc_coprocessor.CALC_SEMANTICS)  # rollouts use the calculator
         self.assertEqual(run_modal._calc_guard_args(roll),
                          ["--calc-repeat-limit", str(run_modal.DEFAULT_CALC_REPEAT_LIMIT)])
         # The training phrasings decide the SFT rows and the rollout prompts: both configs carry their digest.
@@ -373,6 +378,30 @@ class ProtocolMarkerTest(unittest.TestCase):
         for cfg in (newer, no_guard):
             with self.assertRaises(run_modal.ConfigMismatchError):
                 run_modal._is_done(arm["key"], cfg)
+
+    def test_calc_semantics_invalidates_only_calculator_arms(self) -> None:
+        """The degree-angle calculator fix (CALC_SEMANTICS) changes calc-on generations only. Markers written before
+        it (configs without `calc_semantics`) stay done for calc-off arms, whose configs are unchanged, and are refused
+        for calc-on arms (and for the sft-trial step, whose config embeds its eval arms)."""
+        p = {**self.BASE, "ood_sha": "o", "ood_per_tier": 30, "ood_gsm8k_n": 100, "ood_base": True,
+             "eval_base_seeds": 3, "model_tag": "sft", "quick_per_tier": 15}
+        arms = [a for stage in ("eval", "ood", "smoke", "calib", "quickeval") for s in run_modal.build_plan(stage, p)
+                for a in s.get("arms", [])]
+        self.assertTrue(any(a["cfg"]["calc"] == "off" for a in arms) and any(a["cfg"]["calc"] == "on" for a in arms))
+        for a in arms:
+            key, cfg = a["key"], a["cfg"]
+            before = {k: v for k, v in cfg.items() if k != "calc_semantics"}  # the config this arm had before the fix
+            run_modal.finish_stage(self.markers, key, run_modal.config_fingerprint(before), before)
+            if cfg["calc"] == "off":
+                self.assertEqual(cfg, before)
+                self.assertTrue(run_modal._is_done(key, cfg), key)
+            else:
+                self.assertEqual(set(cfg) - set(before), {"calc_semantics"})
+                with self.assertRaisesRegex(run_modal.ConfigMismatchError, "--force"):
+                    run_modal._is_done(key, cfg)
+        (trial,) = run_modal.build_plan("sft-trial", p)
+        self.assertEqual([a["cfg"].get("calc_semantics") for a in trial["cfg"]["eval_arms"]],
+                         [None, calc_coprocessor.CALC_SEMANTICS])
 
     def test_ood_plan_is_fingerprinted_and_leaves_geo_configs_alone(self) -> None:
         p = {**self.BASE, "ood_sha": "o", "ood_per_tier": 15, "ood_gsm8k_n": 100}
