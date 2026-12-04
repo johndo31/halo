@@ -33,7 +33,7 @@ lora_alpha: 128
 lora_target_modules: 'model\.language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
 # --- Attention & kernels ---
-attn_implementation: sdpa             # full-attention layers at head_dim 512 (agent-docs/models/gemma4.md)
+attn_implementation: eager            # Gemma4AudioModel in transformers 5.24.1 rejects sdpa (eager required)
 
 # --- Training ---
 per_device_train_batch_size: 4
