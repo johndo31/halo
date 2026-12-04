@@ -519,6 +519,104 @@ What the CPU tests do cover:
 - generation parity with stock `generate` on tiny random gpt-oss, Gemma 4 MoE and Gemma 4 KV-shared models;
 - the SFT loss mask, under Halo's own collator and the real tokenizers.
 
+## Replay data (sftr)
+
+The geometry SFT rows are short, templated traces. Trained on them alone, gemma-e4b and gpt-oss learned to think
+briefly on everything: in-distribution accuracy rose to about 98%, but GSM8K fell (Gemma, 500 problems: base 94.4%,
+`sft` 83.0%; gpt-oss, 100 problems: 94-95% to 81-85%), and so did the reworded geometry set (gpt-oss with the
+calculator: 85% to 57%). Replay rows keep the model's normal reasoning outside geometry. The untrained base model of
+the same family solves GSM8K TRAIN problems with its own long thinking, and its correct, finished answers are mixed
+into the SFT data (`replay_data.py`). Other families only: MiMo plans and fingerprints are unchanged, and the replay
+stages and tags are refused for it.
+
+**Replay stage** (`--stage replay`, per family):
+
+1. `<prefix>-replay-prompts` (CPU). One seeded permutation of the GSM8K train split (`openai/gsm8k`, config `main`)
+   gives 900 replay prompts and, after them, 200 validation prompts. A question whose normalized text is a test
+   question, or one drawn before, is skipped.
+2. `replay-<prefix>_replay_gsm8ktrain_n900_base_off` (GPU). The base model answers them through
+   `eval_inline_calc.py --records-jsonl`, with the calculator off, its own eval sampling and chat format, one seed and
+   a 4096-token budget. The prompt and the `<answer>` format are the GSM8K OOD eval's.
+3. `<prefix>-replay-build` (CPU). Only correct and finished answers are kept (stopped by the model, not the
+   budget), with exactly one closed reasoning block and a non-empty answer. Each becomes a native SFT row, mapped
+   from the canonical `<think>R</think>C` view as the geometry rows are (`native_sft_row`: gpt-oss `thinking` +
+   `content`, Gemma `reasoning_content` + `content`). Rows longer than the recipe's `max_length` (4096) under Halo's
+   own render are dropped, since Halo would drop them too. The first 600 kept rows in prompt order are used. If fewer
+   are kept, all are used, and the manifest says how many. All 1,200 geometry rows plus these are shuffled with a
+   fixed seed into `sft_train_replay.<prefix>.jsonl`.
+4. With `--hf-user`: the mixed rows go up as the private dataset `<hf-user>/inline-calc-sft-<prefix>-replay`
+   (`inline-calc-sft-gemma4e4b-replay`, `inline-calc-sft-gptoss-replay`).
+
+Files are in `inline_calc/data-<prefix>-replay/` (`data-gemma4e4b-replay`, `data-gptoss-replay`): the prompts, the
+predictions, `replay_train.<prefix>.jsonl`, the mixed rows, and two manifests. `prompts_manifest.json` holds the
+source split, seed, GSM8K digests and the contamination report. `replay_manifest.json` holds the counts per
+outcome, model, sampling, files and the expected step counts. The data is keyed by `key_prefix`, not by the shared
+Gemma `data_key`: replay rows come from one specific base model. The `data` stage must be done first, since it
+provides the geometry rows.
+
+**Contamination guard.** The guard checks normalized text: NFKC, lower case, non-alphanumerics folded to spaces.
+Zero exact overlap is asserted between the replay prompts and the whole GSM8K test split, and also the OOD eval's
+n100 and n500 subsets. The same holds for the validation prompts, which also may not overlap the replay prompts.
+Any overlap raises before a GPU starts. Word-trigram Jaccard pairs above 0.8 (replay vs test, validation vs test,
+validation vs replay) are reported in `prompts_manifest.json`.
+
+**Model tags.** Both train the family's recipe unchanged on the mixed rows, except for the dataset path:
+
+| tag | epochs | steps (1,200 + 600 rows) | checkpoint |
+| --- | --- | --- | --- |
+| `sft` (geometry only) | 3 (recipe) | 216 | `checkpoints/<prefix>-sft-merged` |
+| `sftr` | 3 (recipe) | ~321 | `checkpoints/<prefix>-sftr-merged` |
+| `sftr2` | 2 (`--num_train_epochs=2`) | ~214 | `checkpoints/<prefix>-sftr2-merged` |
+
+Steps follow from the epochs: the recipes set `num_train_epochs: 3.0` and no `max_steps`. Halo holds out 5%
+(`test_size`), then 4 rows per batch and 4 accumulation steps. Fewer replay rows give fewer steps at the same epochs.
+`replay_manifest.json` records the expected counts and the DONE marker the steps reached. gpt-oss trains on the B200,
+as for `sft`. Step keys are `<prefix>-sftr` and `<prefix>-sftr2`. Result files are
+`<prefix>_final_s0_sftr_on.json` and the like. Models publish as `inline-calc-gemma4-e4b-sftr`,
+`inline-calc-gptoss-20b-sftr2` and so on.
+
+```bash
+F=gemma-e4b   # or gpt-oss
+python projects/inline_calc/run_modal.py launch --model-family $F --stage replay --hf-user Johndo3
+# after the replay stage is done (sft refuses while its rows are missing); sftr and sftr2 may run in parallel:
+python projects/inline_calc/run_modal.py launch --model-family $F --stage sft --model-tag sftr
+python projects/inline_calc/run_modal.py launch --model-family $F --stage sft --model-tag sftr2
+python projects/inline_calc/run_modal.py launch --model-family $F --stage quickeval --model-tag sftr --quick-per-tier 15
+# model selection on validation data only (below); base once, then each tag (parallel is fine):
+python projects/inline_calc/run_modal.py launch --model-family $F --stage val --model-tag base
+python projects/inline_calc/run_modal.py launch --model-family $F --stage val --model-tag sftr
+python projects/inline_calc/run_modal.py launch --model-family $F --stage val --model-tag sftr2
+# the reported numbers, for the picked tag (base arms already done are skipped):
+python projects/inline_calc/run_modal.py launch --model-family $F --stage ood --model-tag sftr --ood-gsm8k-n 500 --ood-per-tier 30
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sftr --eval-base-seeds 3
+python projects/inline_calc/run_modal.py launch --model-family $F --stage publish --model-tag sftr --hf-user Johndo3
+```
+
+`ood` without `--ood-base`, `quickeval`, `sft` and `val` without `--val-base` lock only the tag's own steps, so two
+tags can run at once. `eval`, `ood --ood-base` and `val --val-base` also lock the base arms: launch them for one tag
+at a time. A second launch refuses at once, before any GPU starts. The base eval and OOD arms of a replay tag have the
+same keys and configs as for `sft`, so arms already done are skipped.
+
+**Validation and selection (`--stage val`).** The model is picked on validation data. Test sets are never used for
+selection: not the geometry test split, not the GSM8K test split, not the OOD sets. Each tag (plus `base` with
+`--val-base` or `--model-tag base`) is scored with the calculator on and off, one seed, the family's sampling, on:
+
+- `<prefix>_val_geo_n150_<tag>_<on|off>.json`: the geometry `val` split of `generate_dataset.py` (50 per tier,
+  benchmark wording, full budget). The SFT rows of these problems are never trained on;
+- `<prefix>_val_gsm8ktrain_n200_<tag>_<on|off>.json`: the 200 held-out GSM8K train prompts (4096 tokens), disjoint
+  from the replay prompts and the test split.
+
+`select_variant.py` reads these files and prints a table and the pick:
+
+- score = mean(geometry-val accuracy with the calculator on, GSM8K-val accuracy with the calculator on);
+- a variant is flagged if its GSM8K-val accuracy with the calculator on is more than 2 points below base with it off;
+- the pick is the best unflagged variant, and a tie goes to fewer tokens per correct answer.
+
+```bash
+modal volume get halo-runs inline_calc/evals runs_modal/evals
+python3 projects/inline_calc/select_variant.py --results-dir runs_modal/evals --model-family gemma-e4b
+```
+
 ## Tests (CPU, no GPU, no model download except the chat template)
 
 ```bash
@@ -539,6 +637,8 @@ python3 test_model_formats_torch.py  # with torch: tiny gpt-oss / Gemma 4 (MoE, 
 python3 test_sft_native_torch.py  # with torch + Halo: native rows, prompts and the SFT loss mask (tokenizer files only)
 python3 test_eval_fingerprints.py # with torch: MiMo evaluator fingerprints unchanged
 python3 test_multi_model_plan.py  # with `modal`: MiMo plan fingerprints unchanged; other families' plans
+python3 test_replay_data.py       # replay prompts and contamination guard, native replay rows, mix, steps, pick
+python3 test_replay_plan.py       # with `modal`: replay / sftr / sftr2 / val plans; existing family configs unchanged
 ```
 
 ## Known limitations

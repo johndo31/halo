@@ -34,7 +34,8 @@ the grader read. The default `mimo` runs exactly as before (same prompt, samplin
 
 Out-of-distribution sets (ood_eval.py): `--test-set rephrased` (geo_bench test problems in new wording) or
 `--test-set gsm8k` (a fixed GSM8K test subset from the Hub), sized by `--ood-limit`; the default `geo` is the
-benchmark as above.
+benchmark as above. `--records-jsonl` scores the records of a file instead (replay_data.py: GSM8K train prompts for
+the replay rows and the validation slice).
 
 Dependencies: the public Halo image (torch, transformers). The torch-free parts live in
 graft_common.py, gate_calibration.py, geo_bench.py, calc_reward.py, calc_coprocessor.py.
@@ -649,9 +650,23 @@ def run_config(args: argparse.Namespace, records: Sequence[Dict[str, Any]]) -> D
         **ood_run_config(args.test_set, args.ood_limit),
         # Only when on, so the fingerprints of runs on the benchmark wording stay as they were.
         **({"train_phrasing_sha": phrasing_sha()} if args.train_phrasing else {}),
+        # Only for a records file (its problems are in `problems`), so every other fingerprint stays as it was.
+        **({"records_source": "jsonl"} if args.records_jsonl is not None else {}),
         # Only for a non-MiMo model (family and chat template digest), so MiMo fingerprints stay as they were.
         **get_format(args.model_family).run_config_fields(),
     }
+
+
+def load_records_jsonl(path: Path) -> List[Dict[str, Any]]:
+    """Eval records from a JSONL file; each needs id, tier, prompt and verifier_meta, ids unique."""
+    records = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    for r in records:
+        missing = [k for k in ("id", "tier", "prompt", "verifier_meta") if k not in r]
+        if missing:
+            raise ValueError(f"{path}: record {r.get('id')!r} lacks {missing}")
+    if not records or len({r["id"] for r in records}) != len(records):
+        raise ValueError(f"{path}: no records, or duplicate ids")
+    return records
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -708,6 +723,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help=f"Size of an OOD test set: problems per tier for rephrased, problems for gsm8k (defaults "
         f"{DEFAULT_OOD_LIMIT}).",
+    )
+    ap.add_argument(
+        "--records-jsonl",
+        type=Path,
+        default=None,
+        help="Score the records of this JSONL file (id, tier, prompt, verifier_meta per line; replay_data.py writes "
+        "them) instead of a benchmark split or OOD set.",
     )
     ap.add_argument("--max-new-tokens", type=int, default=None,
                     help="Token budget (default per family: mimo 30000, gpt-oss 30000, gemma 8000, gemma-e4b 30000).")
@@ -777,10 +799,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--ood-limit must be >= 1.")
     if args.train_phrasing and (args.split == "test" or args.test_set != "geo"):
         ap.error("--train-phrasing applies to --split train|val of the geo test set only.")
+    if args.records_jsonl is not None and (args.test_set != "geo" or args.limit is not None or args.train_phrasing
+                                           or args.dump_offline_grpo is not None):
+        ap.error("--records-jsonl scores the file's records as they are: no --test-set, --limit, --train-phrasing "
+                 "or --dump-offline-grpo.")
 
     t_start = time.perf_counter()
     test_set_info: Dict[str, Any] = {}
-    if args.test_set == "geo":
+    if args.records_jsonl is not None:
+        records = load_records_jsonl(args.records_jsonl)
+    elif args.test_set == "geo":
         records = build_eval_records(split=args.split, per_tier=args.per_tier, limit=args.limit,
                                      train_phrasing=args.train_phrasing)
     else:

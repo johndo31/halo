@@ -46,6 +46,9 @@ quickeval, eval, ood and publish (no gpucheck, GRPO or `all`). Their steps, file
 prefix (`gptoss-sft`, `gptoss_final_s0_sft_on.json`, checkpoints/gptoss-sft-merged, data-gptoss/), and their step
 configs the family, so no MiMo step, marker or file changes. The gpt-oss SFT steps run on a B200 (FA4 for its live
 attention sinks); every other step on INLINE_CALC_GPU.
+Replay data (replay_data.py, other families only; README "Replay data (sftr)"): `--stage replay` (GSM8K-train prompts,
+base-model generations, replay rows mixed into the geometry rows), then `--stage sft --model-tag sftr|sftr2` (refused
+until the replay stage is done), and `--stage val --model-tag <tag>` for model selection on validation data only.
     python projects/inline_calc/run_modal.py status fc-XXXX     # running / finished / failed, plus held step locks
     python projects/inline_calc/run_modal.py cancel fc-XXXX     # cancel its GPU call, then the chain, then free locks
 Interactive, tied to this machine's session (same flags):
@@ -88,6 +91,21 @@ from eval_loop import EVAL_PROTOCOL  # noqa: E402 - pure Python; on PYTHONPATH i
 from calc_coprocessor import CALC_SEMANTICS  # noqa: E402 - pure Python; on PYTHONPATH in the image
 from graft_common import DEFAULT_CALC_REPEAT_LIMIT  # noqa: E402
 from model_formats import ModelFormat, get_format, restore_export_eos  # noqa: E402 - pure Python
+from replay_data import (  # noqa: E402 - pure Python
+    MIX_SEED,
+    PROMPTS_FILE,
+    PROMPTS_MANIFEST,
+    REPLAY_MANIFEST,
+    REPLAY_MAX_NEW_TOKENS,
+    REPLAY_N_KEEP,
+    REPLAY_N_SAMPLE,
+    REPLAY_SEED,
+    VAL_GEO_PER_TIER,
+    VAL_GSM8K_N,
+    VAL_PROMPTS_FILE,
+    mixed_rows_file,
+    val_stem_prefix,
+)
 
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
 REPO = "/workspace"  # the Halo checkout inside the image
@@ -129,7 +147,13 @@ TIMEOUT_MIN: Dict[str, int] = {
     "grpo": 240,  # offline GRPO + merge
     "publish": 90,
     "gpucheck": 45,  # gpu_selfcheck.py: greedy/sampled parity of continuous batching (+ --hold-min if given)
+    "replay-data": 30,  # replay prompts (GSM8K from the Hub) or replay rows (tokenizer only), CPU
+    "replay": 240,  # base model, calculator off, 900 GSM8K train prompts at up to 4k tokens
+    "val": 360,  # one model, both calculator arms, geometry val (full budget) or GSM8K-train val (4k)
 }
+# Model tags trained on geometry + replay rows (`--stage sft --model-tag ...`), with their extra trainer arguments.
+# `sft` and `sftr` train the recipe's 3 epochs; `sftr2` 2 epochs. Steps follow from the epochs and the data size.
+REPLAY_TAGS: Dict[str, Tuple[str, ...]] = {"sftr": (), "sftr2": ("--num_train_epochs=2",)}
 ORCHESTRATOR_TIMEOUT_S = 24 * 3600  # Modal's maximum; the orchestrator only waits (0.25 CPU)
 
 # A deploy bakes GPU into every GPU function, so each GPU type is its own deployed app: switching GPU means
@@ -267,6 +291,15 @@ def _sft_rows(fmt: ModelFormat) -> str:
     return SFT_DATA if fmt.is_mimo else f"{_data_dir(fmt)}/sft_train.{fmt.data_key}.jsonl"
 
 
+def _replay_dir(fmt: ModelFormat) -> str:
+    """Replay prompts, generations and rows of one family (keyed by family: replay rows come from its base model)."""
+    return f"{DATA}-{fmt.key_prefix}-replay"
+
+
+def _replay_gen_stem(fmt: ModelFormat) -> str:
+    return f"{fmt.key_prefix}_replay_gsm8ktrain_n{REPLAY_N_SAMPLE}_base_off"
+
+
 def _model_dir(tag: str, family: str = "mimo") -> str:
     """`base` -> the hub model; `sft` / `sft-trial` / `grpo-r<N>` -> the merged checkpoint on the volume."""
     fmt = get_format(family)
@@ -376,6 +409,42 @@ def upload_file(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]
     _finish(key, cfg, fp, local_sha=_file_sha(cfg["local"]))
 
 
+@app.function(image=image, cpu=2.0, volumes={VOL: volume}, timeout=TIMEOUT_MIN["replay-data"] * 60)
+def prep_replay_prompts(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """CPU only: the seeded GSM8K-train replay and validation prompts, after the contamination guard
+    (replay_data.py prompts; deterministic, so a rerun rewrites identical files)."""
+    _ensure_dirs()
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    out = _replay_dir(_fmt(cfg))
+    _run(["python", f"{PROJECT}/replay_data.py", "prompts", "--out-dir", out, "--n-replay", str(cfg["n_replay"]),
+          "--n-val", str(cfg["n_val"]), "--seed", str(cfg["seed"])], opts)
+    manifest = json.loads(Path(f"{out}/{PROMPTS_MANIFEST}").read_text())
+    _finish(key, cfg, fp, prompts_sha=_file_sha(f"{out}/{PROMPTS_FILE}"),
+            val_prompts_sha=_file_sha(f"{out}/{VAL_PROMPTS_FILE}"), counts=manifest["counts"],
+            skipped=manifest["skipped"], source=manifest["source"])
+
+
+@app.function(image=image, cpu=4.0, memory=16384, volumes={VOL: volume}, secrets=[hf_secret],
+              timeout=TIMEOUT_MIN["replay-data"] * 60)
+def build_replay(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """CPU only: the replay generations -> native SFT rows (correct, finished, within the recipe's max_length; the
+    first n_keep), mixed with the family's geometry rows (replay_data.py build)."""
+    fmt = _fmt(cfg)
+    _ensure_dirs()
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    out = _replay_dir(fmt)
+    _run(["python", f"{PROJECT}/replay_data.py", "build", "--model-family", fmt.family, "--replay-dir", out,
+          "--preds", f"{out}/{_replay_gen_stem(fmt)}.jsonl", "--geo-rows", _sft_rows(fmt),
+          "--n-keep", str(cfg["n_keep"]), "--mix-seed", str(cfg["mix_seed"])], opts)
+    manifest = json.loads(Path(f"{out}/{REPLAY_MANIFEST}").read_text())
+    _finish(key, cfg, fp, counts=manifest["counts"], files=manifest["files"],
+            expected_sft_steps=manifest["expected_sft_steps"])
+
+
 def _batch_size(opts: Dict[str, Any], fmt: Optional[ModelFormat] = None) -> int:
     """`--batch-size`, else MiMo's per-GPU table, else the family's RTX PRO 6000 estimate (model_formats.py; pass
     `--batch-size` for another GPU type)."""
@@ -390,7 +459,7 @@ def _eval_arm(arm: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> Optiona
     The arm appends per-problem rows to its JSONL as they finish and resumes from it on a rerun."""
     key, cfg = arm["key"], arm["cfg"]
     fmt = _fmt(cfg)
-    stem = f"{EVALS}/{arm['stem']}"
+    stem = f"{arm.get('dir', EVALS)}/{arm['stem']}"
     fp = _begin(key, cfg, force)
     if fp is not None:
         cmd = ["python", f"{PROJECT}/eval_inline_calc.py", "--model", _model_dir(cfg["model_tag"], fmt.family),
@@ -400,7 +469,11 @@ def _eval_arm(arm: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> Optiona
                "--max-new-tokens", str(cfg["max_new_tokens"]),
                "--batch-size", str(_batch_size(opts, fmt)),
                "--out-json", f"{stem}.json", "--out-preds", f"{stem}.jsonl"]
-        if cfg.get("test_set"):  # OOD set: `limit` is its size (per tier for rephrased, total for gsm8k)
+        if cfg.get("records"):  # replay / validation prompts of replay_data.py; `limit` is their number
+            cmd += ["--records-jsonl", cfg["records"]]
+        elif cfg.get("split"):  # geometry val split, `per_tier` problems per tier
+            cmd += ["--split", cfg["split"], "--per-tier", str(cfg["per_tier"])]
+        elif cfg.get("test_set"):  # OOD set: `limit` is its size (per tier for rephrased, total for gsm8k)
             cmd += ["--test-set", cfg["test_set"], "--ood-limit", str(cfg["limit"])]
         elif cfg["limit"]:
             cmd += ["--limit", str(cfg["limit"])]
@@ -441,19 +514,29 @@ def _restore_eos(merged: str, fmt: ModelFormat) -> None:
 
 
 def _train_sft(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """`sft` on the geometry rows; a replay tag (`tag` in the config: sftr, sftr2) on its mixed rows (`rows`), with
+    its extra trainer arguments, into its own checkpoint dirs."""
     fmt = _fmt(cfg)
+    tag = cfg.get("tag", "sft")
+    rows = cfg.get("rows") or _sft_rows(fmt)
     _ensure_dirs()
-    lora, merged = f"{CKPT}/{_named(fmt, 'sft')}-lora", _model_dir("sft", fmt.family)
+    if "rows" in cfg and not Path(rows).is_file():
+        raise RuntimeError(f"{key}: {rows} is missing; run `--stage replay` first.")
+    lora, merged = f"{CKPT}/{_named(fmt, tag)}-lora", _model_dir(tag, fmt.family)
     if force:
         clear_stage(Path(MARKERS), f"{key}.train")
         _wipe(lora, merged)
     fp = _begin(key, cfg, force)
     if fp is None:
         return
-    sft_cfg = _render_config(fmt.sft_yaml, f"{CONFIGS}/{_named(fmt, 'sft')}.yaml", _sft_rows(fmt))
-    _train_and_merge(key, cfg, fp, ["python", "scripts/training/sft.py", sft_cfg], lora, merged, opts)
+    sft_cfg = _render_config(fmt.sft_yaml, f"{CONFIGS}/{_named(fmt, tag)}.yaml", rows)
+    _train_and_merge(key, cfg, fp, ["python", "scripts/training/sft.py", sft_cfg, *cfg.get("train_args", [])],
+                     lora, merged, opts)
     _restore_eos(merged, fmt)
-    _finish(key, cfg, fp)
+    if "rows" in cfg:
+        _finish(key, cfg, fp, train=summarize_training_dir(lora))
+    else:
+        _finish(key, cfg, fp)
 
 
 _TRIAL_EVAL_FIELDS = ("n", "accuracy", "finished_rate", "hit_limit_rate", "mean_gen_tokens", "mean_think_tokens",
@@ -707,6 +790,9 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         raise SystemExit(str(e)) from None
     if not fmt.is_mimo and stage in ("gpucheck", "grpo", "all"):
         raise SystemExit(f"--stage {stage} is implemented for --model-family mimo only")
+    if fmt.is_mimo and (stage in ("replay", "val") or p.get("model_tag") in REPLAY_TAGS):
+        raise SystemExit(f"--stage {stage} / --model-tag {p.get('model_tag')}: replay data and validation are "
+                         f"implemented for the other model families only (--model-family gpt-oss|gemma|gemma-e4b)")
     fam = _family_cfg(fmt, p.get("formats_sha", ""))
     kp = "" if fmt.is_mimo else f"{fmt.key_prefix}-"  # step-key prefix of a non-MiMo family
     budget = fmt.max_new_tokens  # MiMo: 30000, as before
@@ -745,6 +831,68 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         steps.append({"fn": "grpo_train", "kind": "grpo", "key": f"grpo-r{r}",
                       "cfg": {"round_idx": r, "init_tag": init_tag, "rollouts": roll["rollouts"],
                               "rollout_cfg": roll, "yaml_sha": p["grpo_yaml_sha"]}})
+        return steps
+
+    # Replay data (other families): prompts (CPU), base-model generations (GPU), rows + mix (CPU), optional upload.
+    # The prompt sampling is pinned by REPLAY_SEED and the sizes, not by the code digest, so an edit of replay_data.py
+    # never invalidates the GPU generations; the rows step carries the digest.
+    replay_dir = "" if fmt.is_mimo else _replay_dir(fmt)
+    prompts_cfg = {"n_replay": REPLAY_N_SAMPLE, "n_val": VAL_GSM8K_N, "seed": REPLAY_SEED, "source": "gsm8k-train",
+                   **fam}
+    prompts_req = {"key": f"{kp}replay-prompts", "cfg": prompts_cfg}
+    gen_arm: Dict[str, Any] = {}
+    replay_build: Dict[str, Any] = {}
+    if not fmt.is_mimo:
+        gen_cfg = {"model_tag": "base", "calc": "off", "seeds": [0], "limit": REPLAY_N_SAMPLE,
+                   "max_new_tokens": REPLAY_MAX_NEW_TOKENS, "records": f"{replay_dir}/{PROMPTS_FILE}",
+                   "prompts": prompts_cfg, **_protocol_cfg("off"), **fam}
+        gen_arm = {"key": f"replay-{_replay_gen_stem(fmt)}", "cfg": gen_cfg, "stem": _replay_gen_stem(fmt),
+                   "dir": replay_dir}
+        replay_build = {"fn": "build_replay", "kind": "replay-data", "key": f"{kp}replay-build",
+                        "cfg": {"gen": gen_cfg, "data": data_cfg, "n_keep": REPLAY_N_KEEP, "mix_seed": MIX_SEED,
+                                "yaml_sha": sft_yaml_sha, "replay_sha": p.get("replay_sha", ""), **fam},
+                        "requires": [{"key": data_key, "cfg": data_cfg}, {"key": gen_arm["key"], "cfg": gen_cfg}]}
+
+    def replay() -> List[Dict[str, Any]]:
+        steps = [{"fn": "prep_replay_prompts", "kind": "replay-data", **prompts_req},
+                 {"fn": "eval_arms", "kind": "replay", "arms": [gen_arm], "requires": [prompts_req]},
+                 replay_build]
+        if hf_user:
+            steps.append({"fn": "upload_file", "kind": "upload",
+                          "key": f"upload-sft-replay-data-{fmt.key_prefix}-{hf_user}",
+                          "cfg": {"local": f"{replay_dir}/{mixed_rows_file(fmt)}",
+                                  "repo_id": f"{hf_user}/inline-calc-sft-{fmt.key_prefix}-replay",
+                                  "path_in_repo": "data/train.jsonl", "private": private,
+                                  "replay": replay_build["cfg"]}})
+        return steps
+
+    def sft_replay(tag: str) -> List[Dict[str, Any]]:
+        """SFT on geometry + replay rows: the recipe unchanged except the dataset and the tag's trainer arguments.
+        Refused until the replay rows exist (`requires`), so two tags never both run the replay steps."""
+        cfg = {"tag": tag, "data": data_cfg, "replay": replay_build["cfg"],
+               "rows": f"{replay_dir}/{mixed_rows_file(fmt)}", "train_args": list(REPLAY_TAGS[tag]),
+               "yaml_sha": sft_yaml_sha, **fam}
+        return [{"fn": "train_sft_b200" if b200 else "train_sft", "kind": "sft", "key": f"{kp}{tag}", "cfg": cfg,
+                 "requires": [{"key": replay_build["key"], "cfg": replay_build["cfg"]}]}]
+
+    def val(tags: List[str]) -> List[Dict[str, Any]]:
+        """Model selection on validation data only: geometry val split (full budget) and the held-out GSM8K train
+        slice (4k), both calculator arms, one seed. Never a test set."""
+        steps = []
+        for tag in dict.fromkeys(tags):
+            geo, gsm = [], []
+            for calc in ("off", "on"):
+                geo_cfg = {"model_tag": tag, "calc": calc, "seeds": [0], "limit": 0, "split": "val",
+                           "per_tier": VAL_GEO_PER_TIER, "max_new_tokens": budget, "bench_sha": p["bench_sha"],
+                           **_protocol_cfg(calc), **fam}
+                gsm_cfg = {"model_tag": tag, "calc": calc, "seeds": [0], "limit": VAL_GSM8K_N,
+                           "max_new_tokens": REPLAY_MAX_NEW_TOKENS, "records": f"{replay_dir}/{VAL_PROMPTS_FILE}",
+                           "prompts": prompts_cfg, **_protocol_cfg(calc), **fam}
+                for arms, kind, cfg in ((geo, "geo", geo_cfg), (gsm, "gsm8k", gsm_cfg)):
+                    stem = f"{fmt.key_prefix}_{val_stem_prefix(kind)}{tag}_{calc}"
+                    arms.append({"key": f"val-{stem}", "cfg": cfg, "stem": stem})
+            steps += [{"fn": "eval_arms", "kind": "val", "arms": geo},
+                      {"fn": "eval_arms", "kind": "val", "arms": gsm, "requires": [prompts_req]}]
         return steps
 
     full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": budget, "bench_sha": p["bench_sha"]}  # near the full context: no cap decides the score
@@ -789,7 +937,12 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if stage == "data":
         return data
     if stage == "sft":
-        return sft
+        return sft_replay(p["model_tag"]) if p.get("model_tag") in REPLAY_TAGS else sft
+    if stage == "replay":
+        return replay()
+    if stage == "val":
+        tag = p["model_tag"]
+        return val([tag, "base"] if p.get("val_base") else [tag])
     if stage == "sft-trial":
         n = int(p["trial_steps"])
         if n < 2:
@@ -851,6 +1004,8 @@ STEP_FUNCTIONS = {
     "grpo_train": grpo_train,
     "publish": publish,
     "gpucheck": gpucheck,
+    "prep_replay_prompts": prep_replay_prompts,
+    "build_replay": build_replay,
 }
 
 
@@ -1037,6 +1192,8 @@ def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[st
                     if a not in todo:
                         print(f"[skip] {a['key']}: done", flush=True)
                 if todo:
+                    for req in step.get("requires", ()):
+                        _require_done(req["key"], req["cfg"], f"{todo[0]['key']} needs a finished {req['key']} step")
                     print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min)", flush=True)
                     _run_step(fn, (todo, force, opts), keeper)
                 continue
@@ -1124,6 +1281,7 @@ def _code_shas(project_dir: Path) -> Dict[str, str]:
         # Other model families only (no MiMo step config reads these).
         "formats_sha": sha("model_formats.py"),
         "render_sha": sha("render_sft_data.py"),
+        "replay_sha": sha("replay_data.py"),
         "yaml_shas": {f.sft_yaml: sha(f.sft_yaml) for f in (get_format(n) for n in ("gpt-oss", "gemma", "gemma-e4b"))},
         # Everything the GPU self-check exercises: a change to any of it makes `--stage gpucheck` run again.
         "gpucheck_sha": hashlib.sha256("".join(sha(n) for n in GPUCHECK_FILES).encode()).hexdigest()[:16],
@@ -1152,6 +1310,7 @@ def _make_args(
     eval_ood: bool = False,  # eval only: append the ood steps for base and --model-tag
     eval_base_seeds: int = 3,  # eval only: seeds for the base model (1-3); more can be added later
     model_family: str = "mimo",  # mimo | gpt-oss | gemma | gemma-e4b (model_formats.py)
+    val_base: bool = False,  # val only: also run the base model
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -1171,6 +1330,7 @@ def _make_args(
         "eval_ood": eval_ood,
         "eval_base_seeds": eval_base_seeds,
         "model_family": model_family,
+        "val_base": val_base,
     }
     opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
             "hold_min": hold_min}
@@ -1203,13 +1363,14 @@ def main(
     eval_ood: bool = False,
     eval_base_seeds: int = 3,
     model_family: str = "mimo",
+    val_base: bool = False,
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
                               stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps,
                               quick_per_tier, ood_base, ood_per_tier, ood_gsm8k_n, eval_ood,
-                              eval_base_seeds, model_family)
+                              eval_base_seeds, model_family, val_base)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)
