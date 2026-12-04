@@ -26,6 +26,15 @@ re-derived by hand until it ran out of tokens. The rounding error (at most 5e-4)
 0.01 mm / 0.05 deg tolerances, and the SFT traces are built from the same calculator output, so training data
 and inference look alike.
 
+Degree signs (`calc_coprocessor.CALC_SEMANTICS = "deg-angles-v2"`): a postfix `°` (also `º`, `^\circ`,
+`^{\circ}`) makes an angle, carried in degrees. `sin`/`cos`/`tan` of an angle evaluate like `sind`/`cosd`/`tand`;
+angle ± angle, angle × number and angle ÷ number stay angles, and a result that is still an angle is injected in
+degrees (`30.90° + 20.45° =` gives `51.35`); angle ÷ angle is a plain number. Ambiguous uses (angle ± plain number,
+angle × angle, angles in powers or in other functions, a bare `30°`) are refused, so nothing is injected. The first
+version converted `X°` to radians everywhere, so the base models' angle sums got radian results
+(`30.90° + 20.45° =` injected `0.8962266`); expressions without a degree sign, including every expression in the SFT
+traces, evaluate exactly as before.
+
 The model is then fine-tuned with Halo (LoRA SFT) to write such expressions and to accept the injected results
 instead of re-checking them. The submitted model is this SFT model: model tag `sft`, merged checkpoint
 `inline_calc/checkpoints/sft-merged` on the Modal Volume, published as `Johndo3/inline-calc-mimo-9b-sft`. An
@@ -346,9 +355,12 @@ newest complete `checkpoint-N` (the launcher always passes `--resume_from_checkp
 every 35 / 10 steps, keep 2 checkpoints, and save optimizer state for an exact resume). A step whose settings
 changed since it started or finished is refused; `--force` discards that stage's outputs and redoes it (use it
 with a single `--stage`, not with `all`). Eval and rollout steps (and `sft-trial`, which embeds its mini eval) also
-fingerprint the eval protocol (`EVAL_PROTOCOL` in `eval_loop.py`) and the calculator repeat guard, so a step
-finished under an older protocol (e.g. v3 `calib`/`smoke` markers) is refused, not skipped as done: rerun it with
-`--force`.
+fingerprint the eval protocol (`EVAL_PROTOCOL` in `eval_loop.py`) and, for calculator-on arms and rollouts, the
+calculator repeat guard and the calculator semantics (`CALC_SEMANTICS` in `calc_coprocessor.py`), so a step
+finished under an older protocol (e.g. v3 `calib`/`smoke` markers) or an older calculator is refused, not skipped
+as done: rerun it with `--force`. Calculator-off arms never call the calculator and do not record its semantics:
+the degree-sign fix (`deg-angles-v2`) left their configs, fingerprints and DONE markers unchanged and only
+invalidated the calculator-on arms (and `sft-trial`, which embeds its on arm).
 
 **Cost safety.** A child command with no output and no progress-file update for `--stall-min` minutes (default
 15; generation prints a heartbeat every minute, training logs every few steps) is killed and its GPU function

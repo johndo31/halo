@@ -12,9 +12,20 @@ Supported syntax:
       `sqrt`, `abs`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`,
       `deg`, `rad`, `sind`, `cosd`, `tand`, `asind`, `acosd`, `atand`, `atan2d`,
       `min`, `max`
-  - Degree sign: `X°` (also `º`, `^\\circ`) after a number or `(...)` means `X*pi/180`;
-    `sin(X°)`/`cos(X°)`/`tan(X°)` evaluate exactly like `sind(X)`/`cosd(X)`/`tand(X)`.
-    Inverse trig is unchanged (`asin`/`acos`/`atan`/`atan2` return radians, `asind`... degrees).
+  - Degree sign: `X°` (also `º`, `^\\circ`, `^{\\circ}`) after a number or `(...)` makes an *angle*, carried in
+    degrees (never converted to radians and back, so `19.53° + (-80.93°)` is exactly `19.53 + (-80.93)`):
+      - `sin(A)`/`cos(A)`/`tan(A)` of an angle evaluate exactly like `sind`/`cosd`/`tand` of its degrees
+        (`sin(30°)` == `sind(30)`) and give a plain number;
+      - angle +/- angle, unary +/- angle, `(angle)`, angle * plain, plain * angle, angle / plain -> angle;
+      - angle / angle -> plain number (a ratio);
+      - `abs(A)` -> angle; `min`/`max` of angles only -> angle;
+      - a result that is still an angle is returned in degrees, as a plain number (`30.90° + 20.45° =` -> `51.35`,
+        `(30+15)° =` -> `45`); a bare `30°` is a unit annotation and refused;
+      - refused (no result): angle +/- plain number, angle * angle, plain / angle, angles in `^`/`**` (base or
+        exponent), and an angle as the argument of any other function (`sqrt`, `deg`, `rad`, `sind`, `asin`,
+        `atan2`, `rot_extent`, ..., and `min`/`max` mixing angles with plain numbers).
+    Expressions without a degree sign are unaffected. Inverse trig is unchanged (`asin`/`acos`/`atan`/`atan2`
+    return radians, `asind`... degrees).
   - 3D AABB / geometry helper functions:
       - `aabb_gap(a_min, a_max, b_min, b_max)` -> signed 1D separation distance
         (>0 clearance, 0 flush contact, <0 overlap/clash)
@@ -52,6 +63,11 @@ MAX_AST_NODES = 128
 MAX_AST_DEPTH = 32
 MAX_EXPONENT_ABS = 1000
 MAX_TERMINATING_DEC_PLACES = 16
+
+# Version of the calculator's semantics for degree-marked expressions (see the module docstring). Calculator-on eval
+# and rollout configs record it, so their results from an older calculator no longer match; calculator-off configs
+# never call the calculator and do not record it. v2: angles are carried in degrees (before: `X°` -> radians).
+CALC_SEMANTICS = "deg-angles-v2"
 
 # Result formatting (what is injected after `=`). Long results made the model re-derive them by hand, so:
 #  - integers are always exact;
@@ -133,6 +149,17 @@ _DEG_WRAP = "_deg_"
 _DEG_TRIG = {"sin": "sind", "cos": "cosd", "tan": "tand"}
 
 _NumericVal = Union[Fraction, Decimal, float]
+
+
+@dataclass(frozen=True)
+class _Angle:
+    """A value made by a postfix degree sign (`X°`), carried in degrees. Only the operations in the module
+    docstring accept it; everything else refuses (None), so a plain-number consumer never sees it."""
+
+    deg: _NumericVal
+
+
+_Val = Union[_NumericVal, _Angle]
 
 
 @dataclass(frozen=True)
@@ -699,14 +726,118 @@ def _eval_func(name: str, args: Sequence[_NumericVal]) -> Optional[_NumericVal]:
     return None
 
 
+def _arith(op: ast.operator, left: _NumericVal, right: _NumericVal) -> Optional[_NumericVal]:
+    """`left <op> right` on plain numbers (exact rationals where possible)."""
+    if isinstance(op, ast.Pow):
+        return _safe_pow(left, right)
+
+    if isinstance(left, Fraction) and isinstance(right, Fraction):
+        if isinstance(op, ast.Add):
+            return left + right
+        if isinstance(op, ast.Sub):
+            return left - right
+        if isinstance(op, ast.Mult):
+            if (
+                abs(left.numerator) > 1
+                and abs(right.numerator) > 1
+                and (left.numerator.bit_length() + right.numerator.bit_length())
+                > MAX_OUTPUT_DIGITS * 4
+            ):
+                return None
+            return left * right
+        if isinstance(op, ast.Div):
+            if right == 0:
+                return None
+            return left / right
+        return None
+
+    if isinstance(left, float) or isinstance(right, float):
+        fl = _to_float(left)
+        fr = _to_float(right)
+        if fl is None or fr is None:
+            return None
+        if isinstance(op, ast.Add):
+            res = fl + fr
+        elif isinstance(op, ast.Sub):
+            res = fl - fr
+        elif isinstance(op, ast.Mult):
+            res = fl * fr
+        elif isinstance(op, ast.Div):
+            if fr == 0.0:
+                return None
+            res = fl / fr
+        else:
+            return None
+        return res if math.isfinite(res) else None
+
+    # Decimal path (e.g. from irrational sqrt)
+    dl = _to_decimal(left)
+    dr = _to_decimal(right)
+    if dl is None or dr is None:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 64
+        try:
+            if isinstance(op, ast.Add):
+                res_d = dl + dr
+            elif isinstance(op, ast.Sub):
+                res_d = dl - dr
+            elif isinstance(op, ast.Mult):
+                res_d = dl * dr
+            elif isinstance(op, ast.Div):
+                if dr == 0:
+                    return None
+                res_d = dl / dr
+            else:
+                return None
+        except (InvalidOperation, OverflowError, ZeroDivisionError):
+            return None
+    return res_d if res_d.is_finite() else None
+
+
+def _angle_binop(op: ast.operator, left: _Val, right: _Val) -> Optional[_Val]:
+    """A binary operation with at least one angle operand (degrees; see the module docstring), or None."""
+    la, ra = isinstance(left, _Angle), isinstance(right, _Angle)
+    lv = left.deg if isinstance(left, _Angle) else left
+    rv = right.deg if isinstance(right, _Angle) else right
+    if isinstance(op, (ast.Add, ast.Sub)):
+        if not (la and ra):  # angle +/- plain number: ambiguous
+            return None
+    elif isinstance(op, ast.Mult):
+        if la and ra:
+            return None
+    elif isinstance(op, ast.Div):
+        if la and ra:  # a ratio of two angles is a plain number
+            return _arith(op, lv, rv)
+        if not la:  # plain / angle
+            return None
+    else:  # `^`/`**` and anything else
+        return None
+    res = _arith(op, lv, rv)
+    return None if res is None else _Angle(res)
+
+
+def _eval_angle_func(name: str, args: Sequence[_Val]) -> Optional[_Val]:
+    """A whitelisted function with at least one angle argument, or None if that use is not defined."""
+    if not all(isinstance(a, _Angle) for a in args):
+        return None
+    degs = [a.deg for a in args if isinstance(a, _Angle)]
+    if name in _DEG_TRIG and len(degs) == 1:  # `sin(A)` == `sind(degrees)`: a plain number
+        return _eval_func(_DEG_TRIG[name], degs)
+    if name in ("abs", "min", "max"):
+        res = _eval_func(name, degs)
+        return None if res is None else _Angle(res)
+    return None
+
+
 def _eval_ast_node(
     node: ast.AST,
     src: str,
     counter: List[int],
     depth: int,
     env: Optional[Mapping[str, float]] = None,
-) -> Optional[_NumericVal]:
-    """Strictly whitelisted recursive AST evaluator."""
+) -> Optional[_Val]:
+    """Strictly whitelisted recursive AST evaluator (an `_Angle` for degree-marked values)."""
     counter[0] += 1
     if counter[0] > MAX_AST_NODES or depth > MAX_AST_DEPTH:
         return None
@@ -747,7 +878,7 @@ def _eval_ast_node(
         if isinstance(node.op, ast.UAdd):
             return operand
         if isinstance(node.op, ast.USub):
-            return -operand
+            return _Angle(-operand.deg) if isinstance(operand, _Angle) else -operand
         return None
 
     if isinstance(node, ast.BinOp):
@@ -755,95 +886,19 @@ def _eval_ast_node(
         right = _eval_ast_node(node.right, src, counter, depth + 1, env)
         if left is None or right is None:
             return None
-
-        if isinstance(node.op, ast.Pow):
-            return _safe_pow(left, right)
-
-        if isinstance(left, Fraction) and isinstance(right, Fraction):
-            if isinstance(node.op, ast.Add):
-                return left + right
-            if isinstance(node.op, ast.Sub):
-                return left - right
-            if isinstance(node.op, ast.Mult):
-                if (
-                    abs(left.numerator) > 1
-                    and abs(right.numerator) > 1
-                    and (left.numerator.bit_length() + right.numerator.bit_length())
-                    > MAX_OUTPUT_DIGITS * 4
-                ):
-                    return None
-                return left * right
-            if isinstance(node.op, ast.Div):
-                if right == 0:
-                    return None
-                return left / right
-            return None
-
-        if isinstance(left, float) or isinstance(right, float):
-            fl = _to_float(left)
-            fr = _to_float(right)
-            if fl is None or fr is None:
-                return None
-            if isinstance(node.op, ast.Add):
-                res = fl + fr
-            elif isinstance(node.op, ast.Sub):
-                res = fl - fr
-            elif isinstance(node.op, ast.Mult):
-                res = fl * fr
-            elif isinstance(node.op, ast.Div):
-                if fr == 0.0:
-                    return None
-                res = fl / fr
-            else:
-                return None
-            return res if math.isfinite(res) else None
-
-        # Decimal path (e.g. from irrational sqrt)
-        dl = _to_decimal(left)
-        dr = _to_decimal(right)
-        if dl is None or dr is None:
-            return None
-        with localcontext() as ctx:
-            ctx.prec = 64
-            try:
-                if isinstance(node.op, ast.Add):
-                    res_d = dl + dr
-                elif isinstance(node.op, ast.Sub):
-                    res_d = dl - dr
-                elif isinstance(node.op, ast.Mult):
-                    res_d = dl * dr
-                elif isinstance(node.op, ast.Div):
-                    if dr == 0:
-                        return None
-                    res_d = dl / dr
-                else:
-                    return None
-            except (InvalidOperation, OverflowError, ZeroDivisionError):
-                return None
-        return res_d if res_d.is_finite() else None
+        if isinstance(left, _Angle) or isinstance(right, _Angle):
+            return _angle_binop(node.op, left, right)
+        return _arith(node.op, left, right)
 
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or len(node.keywords) != 0:
             return None
         fname = node.func.id
-        if fname == _DEG_WRAP:  # postfix `X°` -> radians
+        if fname == _DEG_WRAP:  # postfix `X°` -> an angle in degrees (`(30°)°` is refused)
             if len(node.args) != 1:
                 return None
             ev = _eval_ast_node(node.args[0], src, counter, depth + 1, env)
-            return None if ev is None else _eval_func("rad", [ev])
-        if (
-            fname in _DEG_TRIG
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Call)
-            and isinstance(node.args[0].func, ast.Name)
-            and node.args[0].func.id == _DEG_WRAP
-            and len(node.args[0].args) == 1
-            and not node.args[0].keywords
-        ):
-            # `sin(X°)` -> `sind(X)` (exact snapping at multiples of 90 degrees, identical to `sind`)
-            counter[0] += 1
-            ev = _eval_ast_node(node.args[0].args[0], src, counter, depth + 2, env)
-            return None if ev is None else _eval_func(_DEG_TRIG[fname], [ev])
+            return None if ev is None or isinstance(ev, _Angle) else _Angle(ev)
         spec = _ALLOWED_FUNCS.get(fname)
         if spec is None:
             return None
@@ -851,13 +906,16 @@ def _eval_ast_node(
         n_args = len(node.args)
         if n_args < min_a or (max_a is not None and n_args > max_a):
             return None
-        eval_args: List[_NumericVal] = []
+        eval_args: List[_Val] = []
         for a in node.args:
             ev = _eval_ast_node(a, src, counter, depth + 1, env)
             if ev is None:
                 return None
             eval_args.append(ev)
-        return _eval_func(fname, eval_args)
+        if any(isinstance(a, _Angle) for a in eval_args):
+            # `sin(X°)` -> `sind(X)` (exact snapping at multiples of 90 degrees, identical to `sind`)
+            return _eval_angle_func(fname, eval_args)
+        return _eval_func(fname, eval_args)  # type: ignore[arg-type]
 
     return None
 
@@ -981,7 +1039,7 @@ def eval_expr_str(raw_expr: str) -> Optional[str]:
     val = _eval_ast_node(tree, src, counter=[0], depth=0, env=None)
     if val is None:
         return None
-    return _format_result(val)
+    return _format_result(val.deg if isinstance(val, _Angle) else val)  # an angle result is given in degrees
 
 
 def eval_parametric_expr(
@@ -1016,7 +1074,7 @@ def eval_parametric_expr(
     val = _eval_ast_node(tree, src, counter=[0], depth=0, env=env)
     if val is None:
         return None
-    return _to_float(val)
+    return _to_float(val.deg if isinstance(val, _Angle) else val)  # an angle result is given in degrees
 
 
 def extract_and_eval_expr(prefix_text: str) -> Optional[Tuple[str, str, float]]:
