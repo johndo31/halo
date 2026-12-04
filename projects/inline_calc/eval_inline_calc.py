@@ -109,12 +109,23 @@ def load_model_and_tokenizer(
     # AutoModelForImageTextToText, so their text weights live under model.language_model.*.
     multimodal = any("ConditionalGeneration" in a for a in archs)
     cls = AutoModelForImageTextToText if multimodal else AutoModelForCausalLM
+    extra: Dict[str, Any] = {}
+    qcfg = getattr(config, "quantization_config", None)
+    qmethod = qcfg.get("quant_method") if isinstance(qcfg, dict) else getattr(qcfg, "quant_method", None)
+    if fmt is not None and not fmt.is_mimo and str(getattr(qmethod, "value", qmethod)) == "mxfp4":
+        # The gpt-oss hub checkpoint stores its experts in MXFP4. Dequantize to bf16 on load in every environment
+        # (transformers otherwise runs the MXFP4 kernels when `kernels` and Triton are installed), so the base model
+        # is evaluated in the same bf16 weights its merged SFT checkpoints have.
+        from transformers import Mxfp4Config  # noqa: PLC0415
+
+        extra["quantization_config"] = Mxfp4Config(dequantize=True)
     model, info = cls.from_pretrained(
         model_id,
         dtype=dtype,
         attn_implementation=attn_impl,
         device_map="cuda" if device.type == "cuda" else None,
         output_loading_info=True,
+        **extra,
     )
     missing = [k for k in info.get("missing_keys", []) if "visual" not in k and "vision" not in k]
     if missing:
