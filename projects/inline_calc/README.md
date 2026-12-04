@@ -320,7 +320,7 @@ list` no running GPU task, and the hold file should stop at a beat before `plann
 the hold file's beats continued through the sleep and ended with `completed: true`.
 
 **GPU type.** A deploy bakes `INLINE_CALC_GPU` into the functions, so each GPU type is its own app,
-`halo-inline-calc-<gpu>` (default `halo-inline-calc-rtxpro6000`). To use another GPU, deploy and launch with the
+`halo-inline-calc-mm-<gpu>` on this branch (default `halo-inline-calc-mm-rtxpro6000`; the submitted MiMo pipeline on `work` deploys `halo-inline-calc-<gpu>`). To use another GPU, deploy and launch with the
 same variable: `INLINE_CALC_GPU=H100 modal deploy ...`, then `INLINE_CALC_GPU=H100 python ... launch ...`.
 Launching a GPU type that is not deployed fails with a hint.
 

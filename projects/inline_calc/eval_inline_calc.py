@@ -127,7 +127,7 @@ def load_model_and_tokenizer(
         output_loading_info=True,
         **extra,
     )
-    missing = [k for k in info.get("missing_keys", []) if "visual" not in k and "vision" not in k]
+    missing = [k for k in info.get("missing_keys", []) if "visual" not in k and "vision" not in k and "audio" not in k]
     if missing:
         raise RuntimeError(
             f"{model_id}: {len(missing)} text weights were not found in the checkpoint (e.g. {missing[:5]}). "

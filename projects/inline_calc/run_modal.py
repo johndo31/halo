@@ -131,7 +131,9 @@ ORCHESTRATOR_TIMEOUT_S = 24 * 3600  # Modal's maximum; the orchestrator only wai
 
 # A deploy bakes GPU into every GPU function, so each GPU type is its own deployed app: switching GPU means
 # `INLINE_CALC_GPU=<type> modal deploy ...` once, then launching with the same INLINE_CALC_GPU.
-APP_NAME = f"halo-inline-calc-{GPU_TAG.rstrip('_')}"
+# Separate Modal app from the submitted MiMo pipeline (branch work, app halo-inline-calc-<gpu>), so a deploy of
+# this branch can never replace the code a running MiMo orchestrator spawns its steps from.
+APP_NAME = f"halo-inline-calc-mm-{GPU_TAG.rstrip('_')}"
 # Step locks are shared by all GPU apps (they share the Volume, its markers and its output files).
 LOCK_DICT_NAME = "halo-inline-calc-locks"
 LOCK_HEARTBEAT_S = 60

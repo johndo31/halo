@@ -115,9 +115,14 @@ class TestMimoUnchanged(unittest.TestCase):
         self.assertEqual(got, MIMO_WORK)
 
     def test_paths_and_batch_size(self) -> None:
+        expected = {k: v for k, v in MIMO_PATHS_WORK.items() if k != "APP"}
         self.assertEqual({"sft": rm._model_dir("sft"), "base": rm._model_dir("base"), "DATA": rm.DATA,
-                          "APP": rm.APP_NAME, "batch": rm._batch_size({}), "BASE_MODEL": rm.BASE_MODEL},
-                         MIMO_PATHS_WORK)
+                          "batch": rm._batch_size({}), "BASE_MODEL": rm.BASE_MODEL}, expected)
+
+    def test_app_separate_from_work(self) -> None:
+        # A deploy of this branch must never replace the app the submitted MiMo pipeline spawns its steps from.
+        self.assertNotEqual(rm.APP_NAME, MIMO_PATHS_WORK["APP"])
+        self.assertTrue(rm.APP_NAME.startswith("halo-inline-calc-mm-"))
 
     def test_mimo_configs_name_no_family(self) -> None:
         for stage in STAGES:
