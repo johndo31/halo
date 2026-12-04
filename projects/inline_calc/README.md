@@ -633,10 +633,15 @@ render check in `round_trip_canonical`).
 1. `gptoss-onpolicy-prompts` (CPU, after `data-gptoss`). A seeded subset of 600 of the 1,200 geometry train
    problems, 200 per tier. Each record carries the template row's own user prompt (the training wording of
    `train_phrasing.py`, with its prompt style) and the benchmark row's verifier metadata.
-2. `onpolicy-gptoss_onpolicy_geotrain_n600_s<seed>_base_on`, seeds 0, 1, 2 (GPU, one step per seed). The BASE
-   model answers them through `eval_inline_calc.py --records-jsonl`: calculator on, the calc-on eval protocol
-   (repeat guard 2, current calculator semantics), the family's sampling (temperature 1.0, top-p 1.0) and chat
-   format, the 30,000-token eval budget, batch 16. A later run with more seeds adds steps and skips the done ones.
+2. `onpolicy-gptoss_onpolicy_geotrain_n600_s<seed>_base_on`, seeds 0, 1, 2 (GPU). One plan step whose arms are
+   the seeds. Unlike other eval steps, whose arms run one after another in one container, this step is marked
+   `parallel`: the orchestrator spawns one GPU container per unfinished seed at once and waits for all of them.
+   The GPU cost is the same; the wall time is about 1/K. Each seed keeps its own key, result files and DONE marker, so a
+   relaunch runs only the unfinished seeds, and a later run with more seeds adds arms. One seed's failure does not
+   stop the others; the step fails after all have ended. The lock entries record every running call, so `cancel`
+   stops all of them. The BASE model answers the prompts through `eval_inline_calc.py --records-jsonl`:
+   calculator on, the calc-on eval protocol (repeat guard 2, current calculator semantics), the family's sampling
+   (temperature 1.0, top-p 1.0) and chat format, the 30,000-token eval budget, batch 16 per container.
 3. `gptoss-onpolicy-build` (CPU). One row per prompt, the best of its K rollouts (below), in
    `rft_train.gptoss.jsonl`. `rft_selection.gptoss.jsonl` lists every rollout's outcome and the pick;
    `onpolicy_manifest.json` holds the counts, coverage (overall and per tier), drops per reason, token statistics,
@@ -734,10 +739,12 @@ modal deploy projects/inline_calc/run_modal.py   # deploys halo-inline-calc-op-r
 
 - Rollouts. One gpt-oss base calc-on arm on the main set (150 problems, one seed) took about 43 min on one
   RTX PRO 6000 at batch 16, so about 0.29 min per rollout.
-  - K=3 x 600 = 1,800 rollouts: about 8.6 h of GPU time (three steps of about 2.9 h, run one after another), so
-    about $29, or roughly $25-35 with model loads and the long tail. 600-prompt arms keep the 16 slots fuller
-    than a 150-problem arm, which could make it faster; budget-length rollouts make it slower.
-  - K=2 x 500 = 1,000 rollouts: about 4.8 h, about $16 (roughly $14-20).
+  - K=3 x 600 = 1,800 rollouts: about 2.9 h of wall time (three RTX PRO 6000 containers in parallel, each
+    about 2.9 h) and about 8.6 GPU-hours, so about $29, or roughly $25-35 with model loads and the long tail.
+    600-prompt arms keep the 16 slots fuller than a 150-problem arm, which could make it faster; budget-length
+    rollouts make it slower. The slowest seed sets the wall time.
+  - K=2 x 500 = 1,000 rollouts: about 2.4 h of wall time (two containers), about 4.8 GPU-hours, about $16
+    (roughly $14-20).
 - Prompt, build and mix steps: CPU, minutes, well under $1.
 - `rft` SFT on one B200. Template SFT (1,200 rows of about 600 tokens, 3 epochs at max_length 4096) took about
   14 min. rft at about 510 rows of about 3.5-4k tokens carries 2.5 to 3 times the tokens, so roughly 30-45 min

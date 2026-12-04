@@ -80,6 +80,12 @@ class TestExistingPlansUnchanged(unittest.TestCase):
             b = plan(stage, model_family="gpt-oss", onpolicy_n=300, onpolicy_k=5, onpolicy_with_replay=True, **kw)
             self.assertEqual(a, b, (stage, kw))
 
+    def test_existing_steps_stay_sequential(self) -> None:
+        # Only the onpolicy rollout step spawns one container per arm; every existing step runs as before.
+        for fam in EXISTING:
+            for stage, kw in existing_cases(fam):
+                self.assertFalse(any(s.get("parallel") for s in plan(stage, model_family=fam, **kw)), (fam, stage))
+
     def test_gptoss_recipe_unchanged(self) -> None:
         self.assertEqual(rm._code_shas(rm.LOCAL_PROJECT_DIR)["yaml_shas"]["sft_gptoss_20b.yaml"], GPTOSS_YAML_SHA)
 
@@ -114,17 +120,19 @@ class TestOnpolicyPlan(unittest.TestCase):
     def test_steps_and_configs(self) -> None:
         p = plan("onpolicy", model_family="gpt-oss")
         d = f"{rm.DATA}-gptoss-onpolicy"
-        self.assertEqual([s["fn"] for s in p], ["prep_onpolicy_prompts", "eval_arms", "eval_arms", "eval_arms",
-                                                "build_onpolicy", "upload_file"])
+        self.assertEqual([s["fn"] for s in p], ["prep_onpolicy_prompts", "eval_arms", "build_onpolicy",
+                                                "upload_file"])
         self.assertEqual(keys(p), ["gptoss-onpolicy-prompts",
-                                   *[[f"onpolicy-gptoss_onpolicy_geotrain_n600_s{s}_base_on"] for s in range(3)],
+                                   [f"onpolicy-gptoss_onpolicy_geotrain_n600_s{s}_base_on" for s in range(3)],
                                    "gptoss-onpolicy-build", "upload-sft-rft-data-gptoss-Johndo3"])
+        # One step whose arms are the seeds, each in its own GPU container at once (run_modal._run_parallel).
+        step = p[1]
+        self.assertEqual((step["kind"], step["parallel"]), ("onpolicy", True))
+        self.assertEqual(step["requires"], [{"key": p[0]["key"], "cfg": p[0]["cfg"]}])
         (eval_main,) = [a for a in plan("eval", model_family="gpt-oss")[3]["arms"] if a["cfg"]["calc"] == "on"]
-        for s, step in enumerate(p[1:4]):
-            (arm,) = step["arms"]
+        for s, arm in enumerate(step["arms"]):
             cfg = arm["cfg"]
             self.assertEqual(arm["dir"], d)
-            self.assertEqual(step["kind"], "onpolicy")
             self.assertEqual((cfg["model_tag"], cfg["calc"], cfg["seeds"], cfg["limit"], cfg["max_new_tokens"]),
                              ("base", "on", [s], 600, 30000))
             self.assertEqual(cfg["records"], f"{d}/onpolicy_prompts_n600.jsonl")
@@ -132,26 +140,25 @@ class TestOnpolicyPlan(unittest.TestCase):
             for k in ("eval_protocol", "calc_repeat_guard", "calc_repeat_limit", "calc_semantics", "model_family",
                       "formats_sha"):
                 self.assertEqual(cfg[k], eval_main["cfg"][k], k)
-            self.assertEqual(step["requires"], [{"key": p[0]["key"], "cfg": p[0]["cfg"]}])
         self.assertEqual(p[0]["requires"], [{"key": "data-gptoss", "cfg": plan("data", model_family="gpt-oss")[0]["cfg"]}])
         self.assertEqual((p[0]["cfg"]["n"], p[0]["cfg"]["source"]), (600, "geo-train-sft-rows"))
-        build = p[4]
-        self.assertEqual([r["key"] for r in build["requires"]], [a["key"] for s in p[1:4] for a in s["arms"]])
+        build = p[2]
+        self.assertEqual([r["key"] for r in build["requires"]], [a["key"] for a in step["arms"]])
         self.assertEqual((build["cfg"]["k"], build["cfg"]["n"], build["cfg"]["max_repeated_calc"],
                           build["cfg"]["sft_yaml"]), (3, 600, 3, "sft_gptoss_20b_onpolicy.yaml"))
-        up = p[5]["cfg"]
+        up = p[3]["cfg"]
         self.assertEqual((up["repo_id"], up["local"], up["private"]),
                          ("Johndo3/inline-calc-sft-gptoss-onpolicy", f"{d}/rft_train.gptoss.jsonl", True))
-        self.assertEqual(p[5]["requires"], [{"key": build["key"], "cfg": build["cfg"]}])
+        self.assertEqual(p[3]["requires"], [{"key": build["key"], "cfg": build["cfg"]}])
         self.assertNotIn("upload_file", [s["fn"] for s in plan("onpolicy", model_family="gpt-oss", hf_user="")])
 
     def test_cheaper_option_and_seeds_add_steps(self) -> None:
         p = plan("onpolicy", model_family="gpt-oss", onpolicy_k=2, onpolicy_n=500)
-        self.assertEqual(keys(p)[1:3], [["onpolicy-gptoss_onpolicy_geotrain_n500_s0_base_on"],
-                                         ["onpolicy-gptoss_onpolicy_geotrain_n500_s1_base_on"]])
-        # A third seed later adds a step; the first two keep their configs (no rerun).
+        self.assertEqual(keys(p)[1], ["onpolicy-gptoss_onpolicy_geotrain_n500_s0_base_on",
+                                      "onpolicy-gptoss_onpolicy_geotrain_n500_s1_base_on"])
+        # A third seed later adds an arm; the first two keep their keys and configs (done arms are skipped).
         p3 = plan("onpolicy", model_family="gpt-oss", onpolicy_k=3, onpolicy_n=500)
-        self.assertEqual([s["arms"][0]["cfg"] for s in p3[1:3]], [s["arms"][0]["cfg"] for s in p[1:3]])
+        self.assertEqual(p3[1]["arms"][:2], p[1]["arms"])
         for bad in ({"onpolicy_n": 0}, {"onpolicy_n": 1201}, {"onpolicy_k": 0}):
             with self.assertRaises(SystemExit, msg=bad):
                 plan("onpolicy", model_family="gpt-oss", **{"onpolicy_n": 600, "onpolicy_k": 3, **bad})
@@ -161,17 +168,17 @@ class TestOnpolicyPlan(unittest.TestCase):
         shas = rm._code_shas(rm.LOCAL_PROJECT_DIR)
         p1 = rm.build_plan("onpolicy", {**params, **shas})
         p2 = rm.build_plan("onpolicy", {**params, **shas, "onpolicy_sha": "0" * 16})
-        self.assertEqual(p1[:4], p2[:4])
-        self.assertNotEqual(p1[4]["cfg"], p2[4]["cfg"])
+        self.assertEqual(p1[:2], p2[:2])
+        self.assertNotEqual(p1[2]["cfg"], p2[2]["cfg"])
 
     def test_with_replay(self) -> None:
         p = plan("onpolicy", model_family="gpt-oss", onpolicy_with_replay=True)
-        self.assertEqual(keys(p)[4:], ["gptoss-onpolicy-build", "gptoss-rftr-build", "upload-sft-rft-data-gptoss-Johndo3",
+        self.assertEqual(keys(p)[2:], ["gptoss-onpolicy-build", "gptoss-rftr-build", "upload-sft-rft-data-gptoss-Johndo3",
                                        "upload-sft-rftr-data-gptoss-Johndo3"])
         replay_build = plan("replay", model_family="gpt-oss")[2]
-        self.assertEqual(p[5]["requires"], [{"key": p[4]["key"], "cfg": p[4]["cfg"]},
+        self.assertEqual(p[3]["requires"], [{"key": p[2]["key"], "cfg": p[2]["cfg"]},
                                             {"key": replay_build["key"], "cfg": replay_build["cfg"]}])
-        self.assertEqual(p[7]["cfg"]["repo_id"], "Johndo3/inline-calc-sft-gptoss-onpolicy-replay")
+        self.assertEqual(p[5]["cfg"]["repo_id"], "Johndo3/inline-calc-sft-gptoss-onpolicy-replay")
 
     def test_refused_for_other_families(self) -> None:
         for fam in ("mimo", "gemma", "gemma-e4b"):
@@ -185,7 +192,7 @@ class TestOnpolicyPlan(unittest.TestCase):
 class TestRftSFT(unittest.TestCase):
     def test_rft_and_rftr(self) -> None:
         op = plan("onpolicy", model_family="gpt-oss", onpolicy_with_replay=True)
-        builds = {"rft": op[4], "rftr": op[5]}
+        builds = {"rft": op[2], "rftr": op[3]}
         shas = rm._code_shas(rm.LOCAL_PROJECT_DIR)
         for tag, rows in (("rft", "rft_train.gptoss.jsonl"), ("rftr", "sft_train_rftr.gptoss.jsonl")):
             (s,) = plan("sft", model_family="gpt-oss", model_tag=tag)
@@ -250,7 +257,7 @@ class TestRftEvalStages(unittest.TestCase):
         self.assertEqual(f"{rm.get_format('gpt-oss').hf_model_prefix}-rft", "inline-calc-gptoss-20b-rft")
 
     def test_rollout_command(self) -> None:
-        arm = plan("onpolicy", model_family="gpt-oss")[2]["arms"][0]
+        arm = plan("onpolicy", model_family="gpt-oss")[1]["arms"][1]
         cmds: List[List[str]] = []
         saved = rm._begin, rm._run, rm._finish
         rm._begin = lambda key, cfg, force: "fp"

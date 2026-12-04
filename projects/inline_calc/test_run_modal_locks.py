@@ -210,6 +210,76 @@ class LockCancelTest(unittest.TestCase):
         self.assertLess(cancel_at, release_at)
         self.assertEqual(self.locks.d, {})
 
+    # A parallel step (onpolicy rollouts): one call per arm, all spawned before any wait, all ids in the locks.
+    PAR_PLAN = [{"fn": "eval_arms", "kind": "onpolicy", "parallel": True,
+                 "arms": [{"key": f"s{i}", "cfg": {"seed": i}} for i in range(3)]}]
+
+    def _run_par(self, fn: FakeFn) -> List[Any]:
+        spawned: List[Any] = []
+        orig = fn.spawn
+
+        def spawn(*args: Any) -> FakeCall:
+            spawned.append(args)
+            return orig(*args)
+
+        fn.spawn = spawn  # type: ignore[method-assign]
+        with mock.patch.dict(run_modal.STEP_FUNCTIONS, {"eval_arms": fn}):
+            try:
+                run_modal._run_plan("onpolicy", self.PAR_PLAN, False, OPTS, "orch-1")
+            finally:
+                self.spawned = spawned
+        return spawned
+
+    def test_parallel_step_spawns_every_arm_then_waits(self) -> None:
+        seen: List[Any] = []
+        fn = FakeFn(self.log, on_get=lambda c: seen.append(self.locks.get("s0").get("child")))
+        spawned = self._run_par(fn)
+        self.assertEqual([a[0] for a in spawned], [[arm] for arm in self.PAR_PLAN[0]["arms"]])
+        self.assertEqual(self.log[:3], ["spawn child-1", "spawn child-2", "spawn child-3"])
+        self.assertEqual(seen, [["child-1", "child-2", "child-3"]] * 3)
+        self.assertEqual(self.locks.d, {})
+        self.assertFalse(any(e.startswith("cancel") for e in self.log))
+
+    def test_parallel_failure_lets_siblings_finish_then_raises(self) -> None:
+        waited: List[str] = []
+
+        def fail_first(call: FakeCall) -> None:
+            waited.append(call.object_id)
+            if call.object_id == "child-1":
+                call.running = False
+                raise RuntimeError("stall")
+
+        with self.assertRaisesRegex(RuntimeError, "stall"):
+            self._run_par(FakeFn(self.log, on_get=fail_first))
+        self.assertEqual(waited, ["child-1", "child-2", "child-3"])
+        self.assertFalse(any(e.startswith("cancel") for e in self.log))
+        self.assertEqual(self.locks.d, {})
+
+    def test_parallel_interrupt_cancels_every_running_call_before_release(self) -> None:
+        def interrupt(call: FakeCall) -> None:
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_par(FakeFn(self.log, on_get=interrupt))
+        cancels = [i for i, e in enumerate(self.log) if e.startswith("cancel")]
+        self.assertEqual([self.log[i] for i in cancels], [f"cancel child-{i} terminate=True" for i in (1, 2, 3)])
+        release_at = min(i for i, e in enumerate(self.log) if e.startswith("release"))
+        self.assertLess(max(cancels), release_at)
+        self.assertEqual(self.locks.d, {})
+
+    def test_stale_lock_and_cli_cancel_with_parallel_children(self) -> None:
+        old = time.time() - run_modal.LOCK_STALE_S - 5
+        self.locks.put("a", {"owner": "dead", "heartbeat_unix": old, "child": ["child-p", "child-q"]})
+        FakeCall("child-p", self.log).running = False
+        FakeCall("child-q", self.log)
+        with self.assertRaisesRegex(RuntimeError, "child-q is still running"):
+            run_modal._acquire_locks(["a"], "orch-1", "data")
+        children, held = run_modal._cancel_chain("dead")
+        self.assertEqual(children, ["child-p", "child-q"])
+        self.assertEqual(held, ["a"])
+        self.assertEqual(run_modal._child_ids(None), [])
+        self.assertEqual(run_modal._child_ids("x"), ["x"])
+
     def test_gpucheck_hold_starts_when_done_with_extra_lock_and_timeout(self) -> None:
         base = {"hf_user": "", "private": True, "smoke_per_tier": 2, "bench_sha": "x", "gen_sha": "y",
                 "phrasing_sha": "t", "sft_yaml_sha": "", "grpo_yaml_sha": "", "gpucheck_sha": "abc"}

@@ -171,7 +171,7 @@ TIMEOUT_MIN: Dict[str, int] = {
     "replay": 240,  # base model, calculator off, 900 GSM8K train prompts at up to 4k tokens
     "val": 360,  # one model, both calculator arms, geometry val (full budget) or GSM8K-train val (4k)
     "onpolicy-data": 30,  # on-policy prompts (data-stage files) or rows (tokenizer only), CPU
-    "onpolicy": 360,  # base model, calculator on, one seed: 600 geometry train prompts at up to 30k tokens (~3 h)
+    "onpolicy": 360,  # per seed container (seeds run in parallel): 600 geometry train prompts at up to 30k tokens (~3 h)
 }
 # Model tags trained on geometry + replay rows (`--stage sft --model-tag ...`), with their extra trainer arguments.
 # `sft` and `sftr` train the recipe's 3 epochs; `sftr2` 2 epochs. Steps follow from the epochs and the data size.
@@ -984,7 +984,7 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
         return steps
 
     # On-policy rows (ONPOLICY_FAMILIES): prompts (CPU), K rollout seeds of the base model with the calculator on under
-    # the eval protocol (GPU, one step per seed, so more seeds later add steps), selection (CPU), optional rft + replay
+    # the eval protocol (GPU, one arm per seed run in parallel; more seeds later add arms), selection (CPU), optional rft + replay
     # mix and upload. As for replay, prompts and rollouts carry no code digest of onpolicy_data.py; the build does.
     onpolicy_on = fmt.family in ONPOLICY_FAMILIES
     op_dir = _onpolicy_dir(fmt) if onpolicy_on else ""
@@ -1021,8 +1021,11 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     def onpolicy() -> List[Dict[str, Any]]:
         steps = [{"fn": "prep_onpolicy_prompts", "kind": "onpolicy-data", **op_prompts,
                   "requires": [{"key": data_key, "cfg": data_cfg}]}]
-        steps += [{"fn": "eval_arms", "kind": "onpolicy", "arms": [a],
-                   "requires": [{"key": op_prompts["key"], "cfg": op_prompts["cfg"]}]} for a in op_arms]
+        # One step, one arm per seed, each arm in its own GPU container at the same time (`parallel`): ~1/K the wall
+        # time at the same GPU cost. Each seed keeps its own key, files and DONE marker, so a relaunch runs only the
+        # unfinished ones.
+        steps.append({"fn": "eval_arms", "kind": "onpolicy", "arms": op_arms, "parallel": True,
+                      "requires": [{"key": op_prompts["key"], "cfg": op_prompts["cfg"]}]})
         steps.append(op_build)
         if p.get("onpolicy_with_replay"):
             steps.append(rftr_build)
@@ -1213,9 +1216,10 @@ def _acquire_locks(keys: List[str], owner: str, stage: str) -> List[str]:
                         f"{cur.get('app')}, heartbeat {age:.0f}s ago). Refusing to run it twice: wait for that call, "
                         f"or cancel it (`python {PROJECT}/run_modal.py cancel {cur.get('owner')}`).")
                 # The orchestrator died without releasing, but the GPU call it started may still be running.
-                if cur.get("child") and _call_running(cur["child"]):
+                live = [c for c in _child_ids(cur.get("child")) if _call_running(c)]
+                if live:
                     raise RuntimeError(
-                        f"step {key}: stale lock of {cur.get('owner')}, but its step call {cur['child']} is still "
+                        f"step {key}: stale lock of {cur.get('owner')}, but its step call {', '.join(live)} is still "
                         f"running. Refusing; cancel it (`python {PROJECT}/run_modal.py cancel {cur.get('owner')}`).")
                 print(f"[lock] {key}: taking over stale lock of {cur.get('owner')} (heartbeat {age:.0f}s ago)",
                       flush=True)
@@ -1251,6 +1255,13 @@ def _call_running(call_id: str) -> bool:
     return False
 
 
+def _child_ids(child: Any) -> List[str]:
+    """The step call ids a lock entry records: one id (a step) or a list (a parallel step's calls), else none."""
+    if not child:
+        return []
+    return [child] if isinstance(child, str) else [c for c in child if c]
+
+
 def _wait_stopped(call_id: str, max_s: float = 180.0, poll_s: float = 5.0) -> bool:
     """After a cancel, wait until the call no longer runs (bounded). Returns False if it still looks alive."""
     deadline = time.time() + max_s
@@ -1264,13 +1275,13 @@ def _wait_stopped(call_id: str, max_s: float = 180.0, poll_s: float = 5.0) -> bo
 
 class _LockKeeper:
     """An orchestrator's held step locks plus the id of the step call it is waiting on (`child`, recorded in every
-    lock entry so `cancel` can stop that GPU call). The heartbeat thread and the orchestrator write the entries
+    lock entry so `cancel` can stop that GPU call; a list of ids while a parallel step runs). The heartbeat thread and the orchestrator write the entries
     under one mutex, so a beat never overwrites a newer child id, and `close` joins the thread so no late beat
     can re-create a lock after `release`."""
 
     def __init__(self, keys: List[str], owner: str) -> None:
         self.keys, self.owner = keys, owner
-        self.child: Optional[str] = None
+        self.child: Optional[Any] = None  # a call id, or a list of them (parallel step)
         self._mu = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._beat, daemon=True)
@@ -1294,7 +1305,7 @@ class _LockKeeper:
                     return
                 self._write()
 
-    def set_child(self, call_id: Optional[str]) -> None:
+    def set_child(self, call_id: Optional[Any]) -> None:
         with self._mu:
             self.child = call_id
             self._write()
@@ -1326,15 +1337,41 @@ def _run_step(fn: Any, args: Tuple[Any, ...], keeper: _LockKeeper) -> None:
     keeper.set_child(None)
 
 
-def _cancel_child(keeper: _LockKeeper) -> bool:
-    if not keeper.child:
-        return True
-    print(f"[cancel] step call {keeper.child} still running; cancelling it", flush=True)
+def _run_parallel(fn: Any, arg_list: List[Tuple[Any, ...]], keeper: _LockKeeper) -> None:
+    """Spawn one step call per argument tuple at once (each its own container), record all their ids in the locks,
+    and wait for every one. A call's own failure does not stop its siblings (each writes its own files and DONE
+    marker); after all have ended the first error is raised. Calls still running when the wait is left (client error,
+    or the orchestrator interrupted) stay recorded, so the caller cancels them before releasing the locks."""
+    calls: List[Any] = []
     try:
-        modal.FunctionCall.from_id(keeper.child).cancel(terminate_containers=True)
-    except Exception as e:  # noqa: BLE001 - its own timeout still bounds it
-        print(f"[cancel] could not cancel {keeper.child}: {e}", flush=True)
-    return _wait_stopped(keeper.child)  # cancellation is asynchronous: release locks only once it has stopped
+        for args in arg_list:
+            calls.append(fn.spawn(*args))
+            keeper.set_child([c.object_id for c in calls])
+        errors: List[Exception] = []
+        for c in calls:
+            try:
+                c.get()
+            except Exception as e:  # noqa: BLE001 - raised after the siblings have ended
+                errors.append(e)
+    finally:
+        live = [c.object_id for c in calls if _call_running(c.object_id)]
+        keeper.set_child(live or None)
+    if errors:
+        raise errors[0]
+
+
+def _cancel_child(keeper: _LockKeeper) -> bool:
+    ids = _child_ids(keeper.child)
+    if not ids:
+        return True
+    for cid in ids:
+        print(f"[cancel] step call {cid} still running; cancelling it", flush=True)
+        try:
+            modal.FunctionCall.from_id(cid).cancel(terminate_containers=True)
+        except Exception as e:  # noqa: BLE001 - its own timeout still bounds it
+            print(f"[cancel] could not cancel {cid}: {e}", flush=True)
+    # Cancellation is asynchronous: release locks only once every call has stopped.
+    return all([_wait_stopped(cid) for cid in ids])
 
 
 def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[str, Any], owner: str) -> None:
@@ -1355,8 +1392,12 @@ def _run_plan(stage: str, plan: List[Dict[str, Any]], force: bool, opts: Dict[st
                 if todo:
                     for req in step.get("requires", ()):
                         _require_done(req["key"], req["cfg"], f"{todo[0]['key']} needs a finished {req['key']} step")
-                    print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min)", flush=True)
-                    _run_step(fn, (todo, force, opts), keeper)
+                    print(f"[run] {[a['key'] for a in todo]} (timeout {timeout_min} min"
+                          f"{', one GPU container per arm, in parallel' if step.get('parallel') else ''})", flush=True)
+                    if step.get("parallel") and len(todo) > 1:
+                        _run_parallel(fn, [([a], force, opts) for a in todo], keeper)
+                    else:
+                        _run_step(fn, (todo, force, opts), keeper)
                 continue
             if not force and not step.get("always_start") and _is_done(step["key"], step["cfg"]):
                 print(f"[skip] {step['key']}: done", flush=True)
@@ -1379,8 +1420,8 @@ def _cancel_chain(call_id: str) -> Tuple[List[str], List[str]]:
     seen: List[str] = []
 
     def cancel_children() -> None:
-        for cid in sorted({v["child"] for _, v in locks.items()
-                           if isinstance(v, dict) and v.get("owner") == call_id and v.get("child")}):
+        for cid in sorted({c for _, v in locks.items() if isinstance(v, dict) and v.get("owner") == call_id
+                           for c in _child_ids(v.get("child"))}):
             if cid in seen:
                 continue
             seen.append(cid)
