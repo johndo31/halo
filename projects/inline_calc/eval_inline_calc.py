@@ -119,10 +119,15 @@ def load_model_and_tokenizer(
         from transformers import Mxfp4Config  # noqa: PLC0415
 
         extra["quantization_config"] = Mxfp4Config(dequantize=True)
+    attn_arg: Any = attn_impl
+    if getattr(config, "audio_config", None) is not None:
+        # Gemma 4 E4B/E2B ship an audio tower whose attention has no SDPA path in transformers; it is never run on
+        # text prompts, so give the towers eager attention and keep the requested backend for the text model.
+        attn_arg = {"": attn_impl, "text_config": attn_impl, "vision_config": "eager", "audio_config": "eager"}
     model, info = cls.from_pretrained(
         model_id,
         dtype=dtype,
-        attn_implementation=attn_impl,
+        attn_implementation=attn_arg,
         device_map="cuda" if device.type == "cuda" else None,
         output_loading_info=True,
         **extra,
