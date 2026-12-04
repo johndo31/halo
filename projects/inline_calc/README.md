@@ -441,10 +441,31 @@ template and the same messages.
 `gpu_selfcheck.py --model-family F` runs the self-check for any family directly.
 
 **Colab.** `colab_runner.sh` runs a family's base-model checks on one Colab GPU with the `colab` CLI: the self-check,
-then a small eval with the calculator off and on (`colab_remote.sh`). It starts and always stops its own session.
+then a small eval with the calculator off and on (`remote_checks.sh`). It starts and always stops its own session.
 
 ```bash
 FAMILY=gemma-e4b GPU=A100 LOCAL_OUT=runs_colab/gemma-e4b bash projects/inline_calc/colab_runner.sh
+```
+
+**RunPod.** `pod_runner.sh` runs the same checks (`remote_checks.sh`, same files in `LOCAL_OUT`) on a RunPod pod
+that already exists, over SSH. The pod needs:
+
+- a PyTorch image with Python 3.11 or newer and torch 2.6 or newer, built for CUDA 12.8 on Blackwell GPUs;
+- SSH over exposed TCP on port 22, with the key `~/.ssh/runpod_ed25519`;
+- disk under `/workspace` for the download: about 14 GB for gpt-oss-20b, 16 GB for E4B, 52 GB for 26B-A4B.
+  gpt-oss downloads in MXFP4; its bf16 copy exists only in GPU memory.
+
+Only transformers 5.24.1 and accelerate 1.11 are installed, and only when missing; the image's torch stays.
+
+- The job runs detached on the pod (`pod_remote.sh`, log `/workspace/ic/pod.log`), capped at `MAX_MIN` - 5 minutes.
+- The runner polls, fetches the results, then writes `FETCHED`.
+- With `SELF_STOP=1`, the default, the pod then stops itself with `runpodctl`, or through the REST API with its own
+  key. Without `FETCHED` it stops anyway 20 minutes after the job ends, and the results stay on its disk.
+- `DRY_RUN=1` prints every command; `PACK_ONLY=1` builds the upload locally; `FETCH_ONLY=1` collects a job that is
+  running or finished.
+
+```bash
+FAMILY=gpt-oss SSH_HOST=<ip> SSH_PORT=<port> LOCAL_OUT=runs_pod/gpt-oss bash projects/inline_calc/pod_runner.sh
 ```
 
 **Recipes.** The three recipes are `sft_gptoss_20b.yaml`, `sft_gemma4_26b.yaml` and `sft_gemma4_e4b.yaml`. All use
