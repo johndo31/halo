@@ -437,7 +437,15 @@ Its step configs also carry the family, so nothing collides with MiMo's markers.
 `data-gptoss/` or `data-gemma4/`. Both Gemma sizes share the rows and the dataset, because they use the same
 template and the same messages.
 
-**Stages.** `gpucheck`, `grpo` and `all` are MiMo-only. So is `--dump-offline-grpo`.
+**Stages.** `gpucheck`, `grpo` and `all` are MiMo-only in the Modal launcher. So is `--dump-offline-grpo`.
+`gpu_selfcheck.py --model-family F` runs the self-check for any family directly.
+
+**Colab.** `colab_runner.sh` runs a family's base-model checks on one Colab GPU with the `colab` CLI: the self-check,
+then a small eval with the calculator off and on (`colab_remote.sh`). It starts and always stops its own session.
+
+```bash
+FAMILY=gemma-e4b GPU=A100 LOCAL_OUT=runs_colab/gemma-e4b bash projects/inline_calc/colab_runner.sh
+```
 
 **Recipes.** The three recipes are `sft_gptoss_20b.yaml`, `sft_gemma4_26b.yaml` and `sft_gemma4_e4b.yaml`. All use
 LoRA r64, the same steps and learning rate as MiMo, and 4k rows.

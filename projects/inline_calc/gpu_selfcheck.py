@@ -28,6 +28,11 @@ clear-margin early divergence.
 Writes a JSON report (rewritten after each section) and exits non-zero on failure.
 
     python projects/inline_calc/gpu_selfcheck.py --out /tmp/gpucheck.json
+
+Other models (`--model-family gpt-oss|gemma|gemma-e4b`, model_formats.py): the same checks in the family's native
+chat format, stop tokens, attention implementation and sampling (d), with the backend's config-less full-length
+cache against stock `generate` and its sliding-window cache in (b). Section (a) runs test_model_formats_torch.py
+(tiny gpt-oss / Gemma 4) instead of the tiny qwen3_5 test.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ from typing import Any, Callable, Dict, Hashable, List, Mapping, Optional, Seque
 
 from continuous_batching import Job, run_continuous, sample_seed
 from graft_common import BASE_MODEL, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P, build_eval_records
+from model_formats import FAMILIES, get_format
 from run_state import write_json_atomic
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -344,9 +350,9 @@ def run_jobs(backend: Any, jobs: Sequence[Job], *, slots: int, eos_ids: Sequence
 # =============================================================================
 
 
-def run_unittest(timeout_s: float = 900.0) -> Dict[str, Any]:
+def run_unittest(timeout_s: float = 900.0, script: str = "test_continuous_batching_torch.py") -> Dict[str, Any]:
     t0 = time.perf_counter()
-    proc = subprocess.run([sys.executable, "test_continuous_batching_torch.py"], cwd=str(PROJECT_DIR),
+    proc = subprocess.run([sys.executable, script], cwd=str(PROJECT_DIR),
                           capture_output=True, text=True, timeout=timeout_s)
     tail = (proc.stdout + proc.stderr).strip().splitlines()[-25:]
     return {"returncode": proc.returncode, "skipped": any("skipped" in line for line in tail[-3:]),
@@ -356,14 +362,19 @@ def run_unittest(timeout_s: float = 900.0) -> Dict[str, Any]:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", type=Path, required=True, help="JSON report (rewritten after every section)")
-    ap.add_argument("--model", default=BASE_MODEL)
+    ap.add_argument("--model-family", choices=FAMILIES, default="mimo",
+                    help="Target model family (model_formats.py); mimo (default) runs exactly as before.")
+    ap.add_argument("--model", default=None, help="Hub id or merged checkpoint (default: the family's base model).")
     ap.add_argument("--max-new-tokens", type=int, default=768, help="greedy budget (longest problem)")
     ap.add_argument("--sample-max-new-tokens", type=int, default=384, help="sampled-check budget")
     args = ap.parse_args(argv)
+    if args.model is None:
+        args.model = BASE_MODEL if args.model_family == "mimo" else get_format(args.model_family).base_model
     if min(args.max_new_tokens, args.sample_max_new_tokens) < 2 * STRICT_PREFIX:
         ap.error(f"token budgets must be >= {2 * STRICT_PREFIX}")
 
     report: Dict[str, Any] = {"passed": None, "failures": [], "warnings": [], "model": args.model,
+                              **({} if args.model_family == "mimo" else {"model_family": args.model_family}),
                               "max_new_tokens": args.max_new_tokens,
                               "sample_max_new_tokens": args.sample_max_new_tokens, "started_unix": time.time()}
 
@@ -405,9 +416,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[], None],
             section: Callable[..., None]) -> None:
+    fmt = get_format(args.model_family)
+    unit_script = "test_continuous_batching_torch.py" if fmt.is_mimo else "test_model_formats_torch.py"
     section("unittest", lambda: (lambda r: (r, [] if r["returncode"] == 0 and not r["skipped"] else
                                             [f"unittest: exit {r['returncode']} skipped={r['skipped']}"], []))(
-        run_unittest()))
+        run_unittest(script=unit_script)))
+    # MiMo keeps its loader, prompt, stop tokens and sampling exactly as before (`nf` None).
+    nf = None if fmt.is_mimo else fmt
+    tokenizer_id = BASE_MODEL if fmt.is_mimo else fmt.base_model
+    temperature, top_p, top_k = ((DEFAULT_TEMPERATURE, DEFAULT_TOP_P, DEFAULT_TOP_K) if fmt.is_mimo
+                                 else (fmt.temperature, fmt.top_p, fmt.top_k))
 
     import torch  # noqa: PLC0415 - GPU part only (the comparison logic above is torch-free)
     import transformers  # noqa: PLC0415
@@ -458,9 +476,9 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
             return scores
 
     t_load = time.perf_counter()
-    model, tok, device = ev.load_model_and_tokenizer(args.model, BASE_MODEL)
+    model, tok, device = ev.load_model_and_tokenizer(args.model, tokenizer_id, nf)
     eq_ids = ev.build_eq_token_set(tok)
-    eos_ids = ev.eos_token_ids(tok, model)
+    eos_ids = ev.eos_token_ids(tok, model, nf)
     cfg = model.config
     text_cfg = getattr(cfg, "text_config", None)
     report["env"] = {
@@ -479,7 +497,7 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
     print(f"[selfcheck] env {json.dumps(report['env'])}", flush=True)
 
     records = build_eval_records(split="test", per_tier=2)  # first 2 per tier, in tier order
-    prompt_tokens = {r["id"]: len(tok(ev.render_generation_prompt(tok, r["prompt"]), add_special_tokens=False)
+    prompt_tokens = {r["id"]: len(tok(ev.render_generation_prompt(tok, r["prompt"], nf), add_special_tokens=False)
                                   ["input_ids"]) for r in records}
     report["problems"] = [{"id": r["id"], "tier": r["tier"], "subtype": r.get("subtype", ""),
                            "prompt_tokens": prompt_tokens[r["id"]]} for r in records]
@@ -499,8 +517,8 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
 
     def backend_run(cls: Any, calc: str, jobs: Sequence[Job], slots: int, max_new: int,
                     budgets: Mapping[Hashable, int], label: str) -> Dict[Hashable, Dict[str, Any]]:
-        backend = cls(model, tok, calc=calc, eq_ids=eq_ids, gate=None, temperature=DEFAULT_TEMPERATURE,
-                      top_p=DEFAULT_TOP_P, top_k=DEFAULT_TOP_K, device=device)
+        backend = cls(model, tok, calc=calc, eq_ids=eq_ids, gate=None, temperature=temperature,
+                      top_p=top_p, top_k=top_k, device=device, fmt=nf)
         peak_reset()
         try:
             with torch.no_grad():
@@ -529,7 +547,7 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
         peak_reset()
         t0 = time.perf_counter()
         for pid in keys:
-            enc = tok([ev.render_generation_prompt(tok, by_id[pid]["prompt"])], return_tensors="pt",
+            enc = tok([ev.render_generation_prompt(tok, by_id[pid]["prompt"], nf)], return_tensors="pt",
                       add_special_tokens=False)
             ids = enc["input_ids"].to(device)
             t1 = time.perf_counter()
@@ -599,8 +617,7 @@ def _checks(args: argparse.Namespace, report: Dict[str, Any], save: Callable[[],
                                              prompt_tokens=prompt_tokens, details_a=run_details(s1),
                                              details_b=run_details(s3), labels=("slots1", "slots3"))
         return {"slots3_vs_slots1": summary, "budgets": budgets,
-                "sampling": {"temperature": DEFAULT_TEMPERATURE, "top_p": DEFAULT_TOP_P, "top_k": DEFAULT_TOP_K,
-                             "seed": 0}}, fails, warns
+                "sampling": {"temperature": temperature, "top_p": top_p, "top_k": top_k, "seed": 0}}, fails, warns
 
     section("greedy_off", greedy_off)
     section("greedy_on", greedy_on)
