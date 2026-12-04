@@ -1,0 +1,96 @@
+# Halo SFT: openai/gpt-oss-20b LoRA on its OWN calculator-on traces (`rft`, rejection-sampled fine-tuning; README
+# "On-policy rejection-sampled SFT"). sft_gptoss_20b.yaml unchanged except:
+# - max_length 16384 (was 4096): the base model's native traces run ~3.7-4.7k tokens per correct geometry answer with
+#   a long tail; onpolicy_data.py drops rows over it before training;
+# - per_device_train_batch_size 1 x gradient_accumulation_steps 16 (was 4 x 4; effective batch 16 as before) and
+#   per_device_eval_batch_size 1: gpt-oss uses no fused linear cross-entropy in Halo, so a micro-batch materializes
+#   its full logits (201,088 vocab; ~6.6 GB bf16 plus a ~13 GB fp32 copy for the loss per 16k-token row). One row
+#   keeps the B200's peak near ~80 GB (42 GB bf16 weights) at the worst length; 4 x 16k would not fit;
+# - dataset and output_dir name the on-policy data and run (run_modal.py overrides both).
+# The rows' calculator results stay in the traces and are trained on, as in the template rows.
+#
+# Launch from the repository root inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 on ONE B200: an adapter run
+# keeps the attention sinks live and frozen (reset_sinks: false below), which needs a sink-carrying kernel; Blackwell
+# auto-selects FA4, which does not run on the RTX PRO 6000 (compute capability 12.x), and eager would hold the full
+# score matrix (agent-docs/models/gpt-oss.md#attention-sinks). Evaluation runs on the RTX PRO 6000 with eager.
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#   python scripts/training/sft.py projects/inline_calc/sft_gptoss_20b_onpolicy.yaml
+# Then merge (run_modal.py also restores the exported eos ids, see model_init_kwargs below):
+#   python scripts/after_training/merge_peft_adapters.py \
+#     --adapter_dir checkpoints/inline-calc/rft-gptoss-20b-lora/checkpoint-<step> --output_dir <merged>
+
+# --- Model ---
+# The release as OpenAI ships it; its MXFP4 experts load dequantized to bf16 (~42 GB).
+model_name_or_path: openai/gpt-oss-20b
+model_init_kwargs:
+  output_router_logits: true          # moe_balancing auto resolves to aux_loss, which sets this too
+  router_aux_loss_coef: 0.001         # the hub config ships 0.9, which would dominate the loss (gpt-oss.md#router-balancing)
+  # Training-only terminator <|end|> (200007) beside <|return|> and <|call|>: Halo's completion mask ends a span at
+  # the next turn's <|start|>, so without it the analysis turn (<|start|>assistant<|channel|>analysis...<|end|>) would
+  # train nothing and only the final answer would be learned. With it, the marker below trains both turns: the
+  # reasoning through its <|end|>, the answer through <|return|> (test_sft_native_torch.py checks the mask with Halo's
+  # collator). run_modal.py writes the hub's eos ids back into the merged checkpoint (model_formats.restore_export_eos);
+  # the evaluator stops only at <|return|> / <|call|> whatever the configs say.
+  eos_token_id: [200002, 200007, 200012]
+reset_sinks: false                    # live, frozen sinks: the pretrained model degenerates when served without them
+
+# --- Dataset ---
+dataset:
+- Johndo3/inline-calc-sft-gptoss-onpolicy
+conversation_field: messages
+# Halo's harmony template with a fixed `Current date` (the evaluator renders prompts with the same file). Not the
+# multiturn template of the shipped examples: it renders every assistant turn with an EMPTY analysis channel, which
+# would drop the reasoning traces.
+chat_template: projects/inline_calc/chat_templates/gpt-oss-harmony-fixed-date.jinja
+force_chat_template: true
+assistant_message_template: "<|start|>assistant"
+test_size: 0.05
+
+# --- LoRA ---
+# Attention only (as the first try): q/k/v/o of every layer. Option for a second run: expert LoRA on the MoE
+# experts (Halo's native expert LoRA; merge with --streaming), at a much larger adapter.
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+
+# --- Attention & kernels ---
+# attn_implementation unset: FA4 on the B200 (carries the live sinks).
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 3.0
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 15
+seed: 42
+
+# --- Sequence Length & Packing ---
+max_length: 16384
+packing: false
+
+# --- Output (relative to the working directory; run_modal.py overrides it with --output_dir) ---
+output_dir: checkpoints/inline-calc/rft-gptoss-20b-lora
+eval_strategy: steps
+eval_steps: 25
+save_strategy: steps
+save_steps: 35
+save_total_limit: 2
+save_only_model: false
+
+# --- Logging ---
+logging_steps: 5
+logging_first_step: true
+report_to: none
+
+# --- Data loading ---
+dataloader_num_workers: 4

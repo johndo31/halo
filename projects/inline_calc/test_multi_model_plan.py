@@ -122,7 +122,8 @@ class TestMimoUnchanged(unittest.TestCase):
     def test_app_separate_from_work(self) -> None:
         # A deploy of this branch must never replace the app the submitted MiMo pipeline spawns its steps from.
         self.assertNotEqual(rm.APP_NAME, MIMO_PATHS_WORK["APP"])
-        self.assertTrue(rm.APP_NAME.startswith("halo-inline-calc-mm-"))
+        # The on-policy branch deploys its own app beside the multi-model one (test_onpolicy_plan.py).
+        self.assertTrue(rm.APP_NAME.startswith("halo-inline-calc-op-"))
 
     def test_mimo_configs_name_no_family(self) -> None:
         for stage in STAGES:

@@ -1,11 +1,13 @@
-"""Pick a trained variant (sft, sftr, sftr2, ...) from its VALIDATION results only (`--stage val`), never a test set.
+"""Pick a trained variant (sft, sftr, sftr2, rft, rftr, ...) from its VALIDATION results only (`--stage val`), never a test set.
 
 Reads `<prefix>_val_geo_n150_<tag>_<on|off>.json` (geometry val split) and `<prefix>_val_gsm8ktrain_n200_<tag>_<on|off>
 .json` (held-out GSM8K train slice) from a local copy of the volume's `inline_calc/evals`, prints a table and the pick:
 - score = mean(geometry-val accuracy with the calculator on, GSM8K-val accuracy with the calculator on);
 - flagged: GSM8K-val accuracy with the calculator on more than 2 points below the base model's with it off;
 - the pick is the best unflagged complete variant (all flagged: the best one, said so); ties go to fewer tokens per
-  correct answer (mean of the two calculator-on arms).
+  correct answer (mean of the two calculator-on arms);
+- with `--tags`, base and sft are always read as references (table and score difference to sft), and the pick is
+  among the given tags only, e.g. `--tags rft` compares rft against sft and base.
 
     modal volume get halo-runs inline_calc/evals runs_modal/evals
     python projects/inline_calc/select_variant.py --results-dir runs_modal/evals --model-family gemma-e4b
@@ -27,6 +29,7 @@ from model_formats import FAMILIES, get_format
 from replay_data import val_stem_prefix
 
 FLAG_DROP = 0.02  # GSM8K-val calc-on accuracy this far below base calc-off is flagged
+REFERENCE_TAGS = ("base", "sft")  # always read with `--tags`
 
 
 @dataclass
@@ -67,13 +70,13 @@ def read_arm(path: Path) -> Arm:
 
 
 def load_variants(results_dir: Path, prefix: str, tags: Optional[Sequence[str]] = None) -> Dict[str, Variant]:
-    """Every tag with at least one validation result (or the given tags), keyed by tag."""
+    """Every tag with at least one validation result (or the given tags and REFERENCE_TAGS), keyed by tag."""
     found: Dict[str, Dict[Tuple[str, str], Arm]] = {}
     for kind in ("geo", "gsm8k"):
         pat = re.compile(rf"{re.escape(prefix)}_{re.escape(val_stem_prefix(kind))}(.+)_(on|off)\.json")
         for path in sorted(Path(results_dir).glob(f"{prefix}_{val_stem_prefix(kind)}*.json")):
             m = pat.fullmatch(path.name)
-            if m and (tags is None or m.group(1) in tags or m.group(1) == "base"):
+            if m and (tags is None or m.group(1) in tags or m.group(1) in REFERENCE_TAGS):
                 found.setdefault(m.group(1), {})[(kind, m.group(2))] = read_arm(path)
     return {tag: Variant(tag, arms) for tag, arms in found.items()}
 
@@ -85,10 +88,11 @@ def flagged(v: Variant, base: Optional[Variant]) -> Optional[bool]:
     return None if ref is None or own is None else own < ref - FLAG_DROP
 
 
-def pick(variants: Dict[str, Variant]) -> Tuple[Optional[str], str]:
-    """(picked tag, why) among the non-base variants."""
+def pick(variants: Dict[str, Variant], among: Optional[Sequence[str]] = None) -> Tuple[Optional[str], str]:
+    """(picked tag, why) among the non-base variants (or the tags in `among`)."""
     base = variants.get("base")
-    cands = [v for t, v in variants.items() if t != "base" and v.complete and v.score is not None]
+    cands = [v for t, v in variants.items() if t != "base" and (among is None or t in among) and v.complete
+             and v.score is not None]
     if not cands:
         return None, "no complete variant with both calculator-on validation results"
     clean = [v for v in cands if flagged(v, base) is False]
@@ -125,7 +129,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not variants:
         raise SystemExit(f"no validation results for {args.model_family} in {args.results_dir}")
     print(table(variants))
-    tag, note = pick(variants)
+    ref = variants.get("sft")
+    for t in sorted(variants):
+        v = variants[t]
+        if t not in REFERENCE_TAGS and ref is not None and v.score is not None and ref.score is not None:
+            print(f"{t} vs sft: score {100 * (v.score - ref.score):+.1f} points")
+    tag, note = pick(variants, args.tags or None)
     print(f"\npick: {tag} ({note}); score = mean(geo-val acc calc on, GSM8K-val acc calc on), flag = GSM8K-val calc "
           f"on > {100 * FLAG_DROP:.0f} points below base calc off, ties -> fewer tokens per correct")
     return 0

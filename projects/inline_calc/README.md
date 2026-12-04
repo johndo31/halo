@@ -329,7 +329,7 @@ list` no running GPU task, and the hold file should stop at a beat before `plann
 the hold file's beats continued through the sleep and ended with `completed: true`.
 
 **GPU type.** A deploy bakes `INLINE_CALC_GPU` into the functions, so each GPU type is its own app,
-`halo-inline-calc-mm-<gpu>` on this branch (default `halo-inline-calc-mm-rtxpro6000`; the submitted MiMo pipeline on `work` deploys `halo-inline-calc-<gpu>`). To use another GPU, deploy and launch with the
+`halo-inline-calc-op-<gpu>` on this branch (default `halo-inline-calc-op-rtxpro6000`; temporary, see "On-policy rejection-sampled SFT"; the multi-model branch deploys `halo-inline-calc-mm-<gpu>`, the submitted MiMo pipeline on `work` `halo-inline-calc-<gpu>`). To use another GPU, deploy and launch with the
 same variable: `INLINE_CALC_GPU=H100 modal deploy ...`, then `INLINE_CALC_GPU=H100 python ... launch ...`.
 Launching a GPU type that is not deployed fails with a hint.
 
@@ -617,6 +617,133 @@ modal volume get halo-runs inline_calc/evals runs_modal/evals
 python3 projects/inline_calc/select_variant.py --results-dir runs_modal/evals --model-family gemma-e4b
 ```
 
+## On-policy rejection-sampled SFT (rft, gpt-oss)
+
+Template SFT hurt gpt-oss-20b. Untrained, with the calculator on, it already scores 72.7% on the main set and 85% on
+the reworded geometry set. After template SFT it scores 57% on the reworded set, and GSM8K falls from 94-95% to
+81-85%: the short templated traces overwrote its native Harmony reasoning. `rft` (rejection-sampled fine-tuning)
+trains on the model's own correct calculator-on traces instead, the shortest clean one per problem. It is neither
+template SFT nor replay: no template rows, no GSM8K rows (unless `rftr`), and the traces are geometry traces the
+model wrote itself with the calculator answering inside them. gpt-oss only: the stage and the `rft`/`rftr` tags are
+refused for MiMo and both Gemma sizes (`onpolicy_data.ONPOLICY_FAMILIES`; another family needs a lossless
+render check in `round_trip_canonical`).
+
+**Onpolicy stage** (`--stage onpolicy`, `onpolicy_data.py`):
+
+1. `gptoss-onpolicy-prompts` (CPU, after `data-gptoss`). A seeded subset of 600 of the 1,200 geometry train
+   problems, 200 per tier. Each record carries the template row's own user prompt (the training wording of
+   `train_phrasing.py`, with its prompt style) and the benchmark row's verifier metadata.
+2. `onpolicy-gptoss_onpolicy_geotrain_n600_s<seed>_base_on`, seeds 0, 1, 2 (GPU, one step per seed). The BASE
+   model answers them through `eval_inline_calc.py --records-jsonl`: calculator on, the calc-on eval protocol
+   (repeat guard 2, current calculator semantics), the family's sampling (temperature 1.0, top-p 1.0) and chat
+   format, the 30,000-token eval budget, batch 16. A later run with more seeds adds steps and skips the done ones.
+3. `gptoss-onpolicy-build` (CPU). One row per prompt, the best of its K rollouts (below), in
+   `rft_train.gptoss.jsonl`. `rft_selection.gptoss.jsonl` lists every rollout's outcome and the pick;
+   `onpolicy_manifest.json` holds the counts, coverage (overall and per tier), drops per reason, token statistics,
+   sampling and expected step count.
+4. With `--onpolicy-with-replay`: `gptoss-rftr-build` (CPU) mixes the rft rows with the gpt-oss replay rows
+   (`replay_train.gptoss.jsonl` of `--stage replay`, which must be done) into `sft_train_rftr.gptoss.jsonl`.
+5. With `--hf-user`: the rft rows go up as the private dataset `<hf-user>/inline-calc-sft-gptoss-onpolicy`
+   (rftr: `<hf-user>/inline-calc-sft-gptoss-onpolicy-replay`).
+
+Files are in `inline_calc/data-gptoss-onpolicy/`. `--onpolicy-k 2 --onpolicy-n 500` is the cheaper option (other
+stems: `..._n500_s0_...`). Pass the same two flags to `--stage sft --model-tag rft`: its step requires the build of
+exactly that choice and refuses otherwise.
+
+**Selection.** A rollout is valid when it is graded correct, finished (stopped by `<|return|>`, not the budget), has
+exactly one closed analysis block and a non-empty final answer, renders back through the native message to exactly
+the generated text, has at most 3 repeated calculator expressions, and fits the recipe's `max_length` (16,384)
+under Halo's own render. Per prompt, the valid rollout with the fewest generated tokens wins (injected tokens
+included), then the one with fewer rechecks, then the lower seed. Prompts without a valid rollout get no row; the
+manifest reports the coverage and how many prompts were lost to the recheck cap or the length limit.
+
+**Recheck count** = repeated calculator expressions + self-doubt markers.
+
+- Repeated calculator expressions: the same normalized expression (whitespace removed, the repeat guard's key)
+  sent to the calculator again. The eval rows record each injected result (`injected_text`) and the refused
+  repeats (`calc_suppressed_repeats`), not the expressions, so the build reconstructs them: each injected result
+  sits right after the `=` of its expression, and `calc_coprocessor` extracts the expression from the text up to
+  it, as the trigger did. Count = sum over expressions of (answered - 1) + refused repeats. The cap (default 3)
+  applies to this part.
+- Self-doubt markers: case-insensitive whole-word "wait", "actually", "hmm", "let me double-check" and "let's
+  verify" (also "double check", "let us verify") in the reasoning only.
+- The eval rows' own `recheck_count` (`calc_reward.count_completion_rechecks`, a broader phrase list) is not used.
+
+**Calculator tokens in the loss.** The calculator-written results stay in each trace exactly as generated, and they
+are trained on like every other assistant token, as in the template rows. `generate_dataset.py` writes `expr =
+result` into the reasoning, and Halo's SFT collator masks only the prompt (the `assistant_message_template` span
+mask, plus the training-only `<|end|>` terminator that keeps the analysis channel in it). No SFT row carries a
+calculator mask; only offline GRPO rows have a `completion_loss_mask` (see Known limitations).
+
+**Recipe** `sft_gptoss_20b_onpolicy.yaml` is `sft_gptoss_20b.yaml` (unchanged; its digest is part of the `sft` and
+`sftr` step configs) except:
+
+- `max_length: 16384` (was 4096). Untrained, gpt-oss spends about 3,700-4,700 tokens per correct geometry answer,
+  with a long tail;
+- `per_device_train_batch_size: 1`, `gradient_accumulation_steps: 16` (was 4 x 4; the effective batch stays 16)
+  and `per_device_eval_batch_size: 1`. Halo has no fused linear cross-entropy for gpt-oss (Liger CE only, its
+  default for the family), so each micro-batch materializes its full logits (201,088 vocabulary): about 6.6 GB
+  bf16 plus a ~13 GB fp32 copy for the loss per 16k-token row. With one row, the estimated B200 peak is about
+  80 GB of 180 GB (42 GB of bf16 weights, LoRA r64 on attention, gradient checkpointing, FA4). Four 16k rows
+  would need roughly 150-170 GB, too close. Confidence: fairly sure that batch 1 fits, unmeasured; read the
+  first steps' memory;
+- `dataset` and `output_dir` name the on-policy data and run (`run_modal.py` overrides both anyway).
+
+**Tags.** Both train `ONPOLICY_YAML` with the recipe's 3 epochs on the B200, as `sft` does:
+
+| tag | rows | steps (3 epochs, 5% held out, effective batch 16) | checkpoint |
+| --- | --- | --- | --- |
+| `rft` | rft rows only (at most 600) | 3 x ceil(0.95 x rows / 16): 400 rows 72, 510 rows 93, 600 rows 108 | `checkpoints/gptoss-rft-merged` |
+| `rftr` | rft rows + 600 replay rows | about 198 at 510 + 600 rows | `checkpoints/gptoss-rftr-merged` |
+
+That is fewer optimizer steps than `sft` (216), but each step carries far more tokens (~16 x 3.5k against
+~16 x 0.6k). The build manifest records the expected steps, the DONE marker the steps reached. Step keys are
+`gptoss-rft` and `gptoss-rftr`. Result files are `gptoss_final_s0_rft_on.json`, `gptoss_val_geo_n150_rft_on.json`,
+`gptoss_ood_gsm8k_n500_rft_on.json` and so on. The model publishes as `inline-calc-gptoss-20b-rft`. The base eval and
+OOD arms have the same keys and configs as for `sft`, so arms already done are skipped.
+
+```bash
+F=gpt-oss
+python projects/inline_calc/run_modal.py launch --model-family $F --stage onpolicy --hf-user Johndo3
+# after the onpolicy stage is done (sft refuses while its rows are missing):
+python projects/inline_calc/run_modal.py launch --model-family $F --stage sft --model-tag rft
+# model selection on validation data only (needs gptoss-replay-prompts, done by `--stage replay`):
+python projects/inline_calc/run_modal.py launch --model-family $F --stage val --model-tag rft
+modal volume get halo-runs inline_calc/evals runs_modal/evals
+python3 projects/inline_calc/select_variant.py --results-dir runs_modal/evals --model-family gpt-oss --tags rft
+# the reported numbers, if rft is picked (base arms already done are skipped):
+python projects/inline_calc/run_modal.py launch --model-family $F --stage ood --model-tag rft --ood-gsm8k-n 500 --ood-per-tier 30
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag rft --eval-base-seeds 3
+```
+
+`select_variant.py --tags rft` always reads base and sft as references, prints rft's score difference to sft, and
+picks among the given tags only. The cheaper rollouts are `--onpolicy-k 2 --onpolicy-n 500` on both the onpolicy
+and the sft launch. `rftr` takes `--onpolicy-with-replay` on the onpolicy launch, then `--stage sft --model-tag rftr`.
+
+**Modal app.** This branch deploys its own app, `halo-inline-calc-op-<gpu>` (default
+`halo-inline-calc-op-rtxpro6000`). Its own deploy never replaces the code that running orchestrators of the
+multi-model app `halo-inline-calc-mm-<gpu>` spawn their steps from. The volume, markers and step locks are shared;
+the new step keys collide with no existing key, and the shared gpt-oss base eval arms stay protected by the locks.
+The separate app is temporary until the branches are merged.
+
+```bash
+modal deploy projects/inline_calc/run_modal.py   # deploys halo-inline-calc-op-rtxpro6000 from this branch
+```
+
+**Cost (estimates, not measured).** Modal list prices: RTX PRO 6000 $3.39/h, B200 $7.49/h.
+
+- Rollouts. One gpt-oss base calc-on arm on the main set (150 problems, one seed) took about 43 min on one
+  RTX PRO 6000 at batch 16, so about 0.29 min per rollout.
+  - K=3 x 600 = 1,800 rollouts: about 8.6 h of GPU time (three steps of about 2.9 h, run one after another), so
+    about $29, or roughly $25-35 with model loads and the long tail. 600-prompt arms keep the 16 slots fuller
+    than a 150-problem arm, which could make it faster; budget-length rollouts make it slower.
+  - K=2 x 500 = 1,000 rollouts: about 4.8 h, about $16 (roughly $14-20).
+- Prompt, build and mix steps: CPU, minutes, well under $1.
+- `rft` SFT on one B200. Template SFT (1,200 rows of about 600 tokens, 3 epochs at max_length 4096) took about
+  14 min. rft at about 510 rows of about 3.5-4k tokens carries 2.5 to 3 times the tokens, so roughly 30-45 min
+  including load and merge, about $4-6. `rftr` (plus 600 replay rows): roughly 45-60 min, about $6-8.
+- Evaluation of the trained model (val, ood, eval) costs as for `sftr`.
+
 ## Tests (CPU, no GPU, no model download except the chat template)
 
 ```bash
@@ -639,6 +766,8 @@ python3 test_eval_fingerprints.py # with torch: MiMo evaluator fingerprints unch
 python3 test_multi_model_plan.py  # with `modal`: MiMo plan fingerprints unchanged; other families' plans
 python3 test_replay_data.py       # replay prompts and contamination guard, native replay rows, mix, steps, pick
 python3 test_replay_plan.py       # with `modal`: replay / sftr / sftr2 / val plans; existing family configs unchanged
+python3 test_onpolicy_data.py     # on-policy prompts, recheck count, harmony rows, selection, build, rftr mix
+python3 test_onpolicy_plan.py     # with `modal`: onpolicy / rft / rftr plans, recipe diff, own app; all existing plans unchanged
 ```
 
 ## Known limitations

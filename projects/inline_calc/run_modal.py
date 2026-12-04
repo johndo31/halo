@@ -49,6 +49,9 @@ attention sinks); every other step on INLINE_CALC_GPU.
 Replay data (replay_data.py, other families only; README "Replay data (sftr)"): `--stage replay` (GSM8K-train prompts,
 base-model generations, replay rows mixed into the geometry rows), then `--stage sft --model-tag sftr|sftr2` (refused
 until the replay stage is done), and `--stage val --model-tag <tag>` for model selection on validation data only.
+On-policy rows (onpolicy_data.py, gpt-oss only; README "On-policy rejection-sampled SFT"): `--stage onpolicy` (K
+calculator-on rollouts of the base model per geometry train prompt, the shortest clean correct one per prompt kept),
+then `--stage sft --model-tag rft` (`rftr` with `--onpolicy-with-replay`), refused until the rows exist.
     python projects/inline_calc/run_modal.py status fc-XXXX     # running / finished / failed, plus held step locks
     python projects/inline_calc/run_modal.py cancel fc-XXXX     # cancel its GPU call, then the chain, then free locks
 Interactive, tied to this machine's session (same flags):
@@ -104,7 +107,24 @@ from replay_data import (  # noqa: E402 - pure Python
     VAL_GSM8K_N,
     VAL_PROMPTS_FILE,
     mixed_rows_file,
+    replay_rows_file,
     val_stem_prefix,
+)
+from onpolicy_data import (  # noqa: E402 - pure Python
+    MAX_REPEATED_CALC,
+    ONPOLICY_FAMILIES,
+    ONPOLICY_K,
+    ONPOLICY_MANIFEST,
+    ONPOLICY_N,
+    ONPOLICY_SEED,
+    ONPOLICY_YAML,
+    PROMPTS_MANIFEST as ONPOLICY_PROMPTS_MANIFEST,
+    RFTR_MANIFEST,
+    RFTR_MIX_SEED,
+    gen_stem as onpolicy_gen_stem,
+    prompts_file as onpolicy_prompts_file,
+    rft_rows_file,
+    rftr_rows_file,
 )
 
 BASE_MODEL = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
@@ -150,17 +170,24 @@ TIMEOUT_MIN: Dict[str, int] = {
     "replay-data": 30,  # replay prompts (GSM8K from the Hub) or replay rows (tokenizer only), CPU
     "replay": 240,  # base model, calculator off, 900 GSM8K train prompts at up to 4k tokens
     "val": 360,  # one model, both calculator arms, geometry val (full budget) or GSM8K-train val (4k)
+    "onpolicy-data": 30,  # on-policy prompts (data-stage files) or rows (tokenizer only), CPU
+    "onpolicy": 360,  # base model, calculator on, one seed: 600 geometry train prompts at up to 30k tokens (~3 h)
 }
 # Model tags trained on geometry + replay rows (`--stage sft --model-tag ...`), with their extra trainer arguments.
 # `sft` and `sftr` train the recipe's 3 epochs; `sftr2` 2 epochs. Steps follow from the epochs and the data size.
 REPLAY_TAGS: Dict[str, Tuple[str, ...]] = {"sftr": (), "sftr2": ("--num_train_epochs=2",)}
+# Model tags trained on on-policy rows (`--stage sft --model-tag ...`, ONPOLICY_FAMILIES only) with ONPOLICY_YAML:
+# `rft` on the rft rows alone, `rftr` on rft + replay rows (built with `--stage onpolicy --onpolicy-with-replay`).
+ONPOLICY_TAGS = ("rft", "rftr")
 ORCHESTRATOR_TIMEOUT_S = 24 * 3600  # Modal's maximum; the orchestrator only waits (0.25 CPU)
 
 # A deploy bakes GPU into every GPU function, so each GPU type is its own deployed app: switching GPU means
 # `INLINE_CALC_GPU=<type> modal deploy ...` once, then launching with the same INLINE_CALC_GPU.
 # Separate Modal app from the submitted MiMo pipeline (branch work, app halo-inline-calc-<gpu>), so a deploy of
-# this branch can never replace the code a running MiMo orchestrator spawns its steps from.
-APP_NAME = f"halo-inline-calc-mm-{GPU_TAG.rstrip('_')}"
+# this branch can never replace the code a running MiMo orchestrator spawns its steps from. The on-policy branch
+# deploys its own app as well (`-op-`, not the multi-model branch's `-mm-`), so it can run while orchestrators of the
+# `-mm-` app are live; temporary until the branches are merged. Volume, markers and locks are shared.
+APP_NAME = f"halo-inline-calc-op-{GPU_TAG.rstrip('_')}"
 # Step locks are shared by all GPU apps (they share the Volume, its markers and its output files).
 LOCK_DICT_NAME = "halo-inline-calc-locks"
 LOCK_HEARTBEAT_S = 60
@@ -298,6 +325,11 @@ def _replay_dir(fmt: ModelFormat) -> str:
 
 def _replay_gen_stem(fmt: ModelFormat) -> str:
     return f"{fmt.key_prefix}_replay_gsm8ktrain_n{REPLAY_N_SAMPLE}_base_off"
+
+
+def _onpolicy_dir(fmt: ModelFormat) -> str:
+    """On-policy prompts, rollouts and rows of one family (keyed by family: the rows come from its base model)."""
+    return f"{DATA}-{fmt.key_prefix}-onpolicy"
 
 
 def _model_dir(tag: str, family: str = "mimo") -> str:
@@ -445,6 +477,57 @@ def build_replay(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any
             expected_sft_steps=manifest["expected_sft_steps"])
 
 
+@app.function(image=image, cpu=2.0, volumes={VOL: volume}, timeout=TIMEOUT_MIN["onpolicy-data"] * 60)
+def prep_onpolicy_prompts(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """CPU only: a seeded subset of the family's geometry SFT rows as eval records, with the rows' own user prompts
+    (onpolicy_data.py prompts; deterministic, so a rerun rewrites identical files)."""
+    fmt = _fmt(cfg)
+    _ensure_dirs()
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    out = _onpolicy_dir(fmt)
+    _run(["python", f"{PROJECT}/onpolicy_data.py", "prompts", "--model-family", fmt.family, "--data-dir",
+          _data_dir(fmt), "--out-dir", out, "--n", str(cfg["n"]), "--seed", str(cfg["seed"])], opts)
+    manifest = json.loads(Path(f"{out}/{ONPOLICY_PROMPTS_MANIFEST}").read_text())
+    _finish(key, cfg, fp, prompts_sha=_file_sha(f"{out}/{onpolicy_prompts_file(cfg['n'])}"),
+            per_tier=manifest["per_tier"], prompt_styles=manifest["prompt_styles"])
+
+
+@app.function(image=image, cpu=4.0, memory=16384, volumes={VOL: volume}, secrets=[hf_secret],
+              timeout=TIMEOUT_MIN["onpolicy-data"] * 60)
+def build_onpolicy(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """CPU only: the K rollout files -> the shortest clean correct rollout per prompt as a native SFT row
+    (onpolicy_data.py build; the length check renders under ONPOLICY_YAML)."""
+    fmt = _fmt(cfg)
+    _ensure_dirs()
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    out = _onpolicy_dir(fmt)
+    preds = [f"{out}/{onpolicy_gen_stem(fmt, cfg['n'], s)}.jsonl" for s in range(cfg["k"])]
+    _run(["python", f"{PROJECT}/onpolicy_data.py", "build", "--model-family", fmt.family, "--onpolicy-dir", out,
+          "--n", str(cfg["n"]), "--preds", *preds, "--max-repeated-calc", str(cfg["max_repeated_calc"])], opts)
+    manifest = json.loads(Path(f"{out}/{ONPOLICY_MANIFEST}").read_text())
+    _finish(key, cfg, fp, counts=manifest["counts"], files=manifest["files"],
+            expected_sft_steps=manifest["expected_sft_steps"])
+
+
+@app.function(image=image, cpu=2.0, volumes={VOL: volume}, timeout=TIMEOUT_MIN["onpolicy-data"] * 60)
+def build_rftr(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
+    """CPU only: rft rows + the family's replay rows, shuffled (onpolicy_data.py mix), for the `rftr` tag."""
+    fmt = _fmt(cfg)
+    _ensure_dirs()
+    fp = _begin(key, cfg, force)
+    if fp is None:
+        return
+    out = _onpolicy_dir(fmt)
+    _run(["python", f"{PROJECT}/onpolicy_data.py", "mix", "--model-family", fmt.family, "--onpolicy-dir", out,
+          "--replay-rows", f"{_replay_dir(fmt)}/{replay_rows_file(fmt)}", "--mix-seed", str(cfg["mix_seed"])], opts)
+    manifest = json.loads(Path(f"{out}/{RFTR_MANIFEST}").read_text())
+    _finish(key, cfg, fp, files=manifest["files"], expected_sft_steps=manifest["expected_sft_steps"])
+
+
 def _batch_size(opts: Dict[str, Any], fmt: Optional[ModelFormat] = None) -> int:
     """`--batch-size`, else MiMo's per-GPU table, else the family's RTX PRO 6000 estimate (model_formats.py; pass
     `--batch-size` for another GPU type)."""
@@ -515,13 +598,15 @@ def _restore_eos(merged: str, fmt: ModelFormat) -> None:
 
 def _train_sft(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) -> None:
     """`sft` on the geometry rows; a replay tag (`tag` in the config: sftr, sftr2) on its mixed rows (`rows`), with
-    its extra trainer arguments, into its own checkpoint dirs."""
+    its extra trainer arguments, into its own checkpoint dirs; an on-policy tag (rft, rftr) likewise, with its own
+    recipe (`sft_yaml` in the config)."""
     fmt = _fmt(cfg)
     tag = cfg.get("tag", "sft")
     rows = cfg.get("rows") or _sft_rows(fmt)
     _ensure_dirs()
     if "rows" in cfg and not Path(rows).is_file():
-        raise RuntimeError(f"{key}: {rows} is missing; run `--stage replay` first.")
+        raise RuntimeError(f"{key}: {rows} is missing; run `--stage replay` (sftr*) or `--stage onpolicy` (rft*) "
+                           f"first.")
     lora, merged = f"{CKPT}/{_named(fmt, tag)}-lora", _model_dir(tag, fmt.family)
     if force:
         clear_stage(Path(MARKERS), f"{key}.train")
@@ -529,7 +614,7 @@ def _train_sft(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any])
     fp = _begin(key, cfg, force)
     if fp is None:
         return
-    sft_cfg = _render_config(fmt.sft_yaml, f"{CONFIGS}/{_named(fmt, tag)}.yaml", rows)
+    sft_cfg = _render_config(cfg.get("sft_yaml") or fmt.sft_yaml, f"{CONFIGS}/{_named(fmt, tag)}.yaml", rows)
     _train_and_merge(key, cfg, fp, ["python", "scripts/training/sft.py", sft_cfg, *cfg.get("train_args", [])],
                      lora, merged, opts)
     _restore_eos(merged, fmt)
@@ -793,6 +878,9 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if fmt.is_mimo and (stage in ("replay", "val") or p.get("model_tag") in REPLAY_TAGS):
         raise SystemExit(f"--stage {stage} / --model-tag {p.get('model_tag')}: replay data and validation are "
                          f"implemented for the other model families only (--model-family gpt-oss|gemma|gemma-e4b)")
+    if fmt.family not in ONPOLICY_FAMILIES and (stage == "onpolicy" or p.get("model_tag") in ONPOLICY_TAGS):
+        raise SystemExit(f"--stage {stage} / --model-tag {p.get('model_tag')}: on-policy rows (rft) are implemented "
+                         f"for --model-family {'|'.join(ONPOLICY_FAMILIES)} only")
     fam = _family_cfg(fmt, p.get("formats_sha", ""))
     kp = "" if fmt.is_mimo else f"{fmt.key_prefix}-"  # step-key prefix of a non-MiMo family
     budget = fmt.max_new_tokens  # MiMo: 30000, as before
@@ -895,6 +983,72 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
                       {"fn": "eval_arms", "kind": "val", "arms": gsm, "requires": [prompts_req]}]
         return steps
 
+    # On-policy rows (ONPOLICY_FAMILIES): prompts (CPU), K rollout seeds of the base model with the calculator on under
+    # the eval protocol (GPU, one step per seed, so more seeds later add steps), selection (CPU), optional rft + replay
+    # mix and upload. As for replay, prompts and rollouts carry no code digest of onpolicy_data.py; the build does.
+    onpolicy_on = fmt.family in ONPOLICY_FAMILIES
+    op_dir = _onpolicy_dir(fmt) if onpolicy_on else ""
+    op_n = int(ONPOLICY_N if p.get("onpolicy_n") is None else p["onpolicy_n"])
+    op_k = int(ONPOLICY_K if p.get("onpolicy_k") is None else p["onpolicy_k"])
+    op_prompts: Dict[str, Any] = {}
+    op_arms: List[Dict[str, Any]] = []
+    op_build: Dict[str, Any] = {}
+    rftr_build: Dict[str, Any] = {}
+    if onpolicy_on:
+        if not 1 <= op_n <= data_cfg["n_train"] or op_k < 1:
+            raise SystemExit(f"--onpolicy-n must be in 1..{data_cfg['n_train']} and --onpolicy-k >= 1")
+        op_prompts = {"key": f"{kp}onpolicy-prompts",
+                      "cfg": {"n": op_n, "seed": ONPOLICY_SEED, "source": "geo-train-sft-rows", "data": data_cfg,
+                              **fam}}
+        for seed in range(op_k):
+            gcfg = {"model_tag": "base", "calc": "on", "seeds": [seed], "limit": op_n, "max_new_tokens": budget,
+                    "records": f"{op_dir}/{onpolicy_prompts_file(op_n)}", "prompts": op_prompts["cfg"],
+                    **_protocol_cfg("on"), **fam}
+            stem = onpolicy_gen_stem(fmt, op_n, seed)
+            op_arms.append({"key": f"onpolicy-{stem}", "cfg": gcfg, "stem": stem, "dir": op_dir})
+        op_build = {"fn": "build_onpolicy", "kind": "onpolicy-data", "key": f"{kp}onpolicy-build",
+                    "cfg": {"gens": [a["cfg"] for a in op_arms], "n": op_n, "k": op_k,
+                            "max_repeated_calc": MAX_REPEATED_CALC, "sft_yaml": ONPOLICY_YAML,
+                            "yaml_sha": p.get("onpolicy_yaml_sha", ""), "onpolicy_sha": p.get("onpolicy_sha", ""),
+                            **fam},
+                    "requires": [{"key": a["key"], "cfg": a["cfg"]} for a in op_arms]}
+        rftr_build = {"fn": "build_rftr", "kind": "onpolicy-data", "key": f"{kp}rftr-build",
+                      "cfg": {"onpolicy": op_build["cfg"], "replay": replay_build["cfg"], "mix_seed": RFTR_MIX_SEED,
+                              "onpolicy_sha": p.get("onpolicy_sha", ""), **fam},
+                      "requires": [{"key": op_build["key"], "cfg": op_build["cfg"]},
+                                   {"key": replay_build["key"], "cfg": replay_build["cfg"]}]}
+
+    def onpolicy() -> List[Dict[str, Any]]:
+        steps = [{"fn": "prep_onpolicy_prompts", "kind": "onpolicy-data", **op_prompts,
+                  "requires": [{"key": data_key, "cfg": data_cfg}]}]
+        steps += [{"fn": "eval_arms", "kind": "onpolicy", "arms": [a],
+                   "requires": [{"key": op_prompts["key"], "cfg": op_prompts["cfg"]}]} for a in op_arms]
+        steps.append(op_build)
+        if p.get("onpolicy_with_replay"):
+            steps.append(rftr_build)
+        if hf_user:
+            uploads = [("rft", op_build, rft_rows_file(fmt), "onpolicy")]
+            if p.get("onpolicy_with_replay"):
+                uploads.append(("rftr", rftr_build, rftr_rows_file(fmt), "onpolicy-replay"))
+            for tag, build, rows_file, suffix in uploads:
+                steps.append({"fn": "upload_file", "kind": "upload",
+                              "key": f"upload-sft-{tag}-data-{fmt.key_prefix}-{hf_user}",
+                              "cfg": {"local": f"{op_dir}/{rows_file}",
+                                      "repo_id": f"{hf_user}/inline-calc-sft-{fmt.key_prefix}-{suffix}",
+                                      "path_in_repo": "data/train.jsonl", "private": private, tag: build["cfg"]},
+                              "requires": [{"key": build["key"], "cfg": build["cfg"]}]})
+        return steps
+
+    def sft_onpolicy(tag: str) -> List[Dict[str, Any]]:
+        """SFT on the on-policy rows with ONPOLICY_YAML (the recipe at max_length 16384, effective batch 16) and the
+        recipe's epochs. Refused until the rows exist (`requires`)."""
+        build = op_build if tag == "rft" else rftr_build
+        rows = f"{op_dir}/{rft_rows_file(fmt) if tag == 'rft' else rftr_rows_file(fmt)}"
+        cfg = {"tag": tag, "rows": rows, "onpolicy": build["cfg"], "train_args": [], "sft_yaml": ONPOLICY_YAML,
+               "yaml_sha": p.get("onpolicy_yaml_sha", ""), **fam}
+        return [{"fn": "train_sft_b200" if b200 else "train_sft", "kind": "sft", "key": f"{kp}{tag}", "cfg": cfg,
+                 "requires": [{"key": build["key"], "cfg": build["cfg"]}]}]
+
     full = {"seeds": [0, 1, 2], "limit": 0, "max_new_tokens": budget, "bench_sha": p["bench_sha"]}  # near the full context: no cap decides the score
     ev = {"fmt": fmt, "formats_sha": p.get("formats_sha", "")}  # every eval step of this family
 
@@ -937,7 +1091,11 @@ def build_plan(stage: str, p: Dict[str, Any]) -> List[Dict[str, Any]]:
     if stage == "data":
         return data
     if stage == "sft":
+        if p.get("model_tag") in ONPOLICY_TAGS:
+            return sft_onpolicy(p["model_tag"])
         return sft_replay(p["model_tag"]) if p.get("model_tag") in REPLAY_TAGS else sft
+    if stage == "onpolicy":
+        return onpolicy()
     if stage == "replay":
         return replay()
     if stage == "val":
@@ -1006,6 +1164,9 @@ STEP_FUNCTIONS = {
     "gpucheck": gpucheck,
     "prep_replay_prompts": prep_replay_prompts,
     "build_replay": build_replay,
+    "prep_onpolicy_prompts": prep_onpolicy_prompts,
+    "build_onpolicy": build_onpolicy,
+    "build_rftr": build_rftr,
 }
 
 
@@ -1282,6 +1443,8 @@ def _code_shas(project_dir: Path) -> Dict[str, str]:
         "formats_sha": sha("model_formats.py"),
         "render_sha": sha("render_sft_data.py"),
         "replay_sha": sha("replay_data.py"),
+        "onpolicy_sha": sha("onpolicy_data.py"),
+        "onpolicy_yaml_sha": sha(ONPOLICY_YAML),
         "yaml_shas": {f.sft_yaml: sha(f.sft_yaml) for f in (get_format(n) for n in ("gpt-oss", "gemma", "gemma-e4b"))},
         # Everything the GPU self-check exercises: a change to any of it makes `--stage gpucheck` run again.
         "gpucheck_sha": hashlib.sha256("".join(sha(n) for n in GPUCHECK_FILES).encode()).hexdigest()[:16],
@@ -1311,6 +1474,9 @@ def _make_args(
     eval_base_seeds: int = 3,  # eval only: seeds for the base model (1-3); more can be added later
     model_family: str = "mimo",  # mimo | gpt-oss | gemma | gemma-e4b (model_formats.py)
     val_base: bool = False,  # val only: also run the base model
+    onpolicy_n: int = ONPOLICY_N,  # onpolicy (and sft --model-tag rft*): geometry train prompts
+    onpolicy_k: int = ONPOLICY_K,  # onpolicy (and sft --model-tag rft*): rollouts (seeds) per prompt
+    onpolicy_with_replay: bool = False,  # onpolicy only: also build the rftr rows (rft + replay)
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """(params, opts) for `orchestrate`, after checking the plan locally (a bad stage fails before anything starts).
     The defaults here are the CLI defaults of both launchers."""
@@ -1331,6 +1497,9 @@ def _make_args(
         "eval_base_seeds": eval_base_seeds,
         "model_family": model_family,
         "val_base": val_base,
+        "onpolicy_n": onpolicy_n,
+        "onpolicy_k": onpolicy_k,
+        "onpolicy_with_replay": onpolicy_with_replay,
     }
     opts = {"stall_min": stall_min, "commit_min": commit_min, "timeout_min": timeout_min, "batch_size": batch_size,
             "hold_min": hold_min}
@@ -1364,13 +1533,17 @@ def main(
     eval_base_seeds: int = 3,
     model_family: str = "mimo",
     val_base: bool = False,
+    onpolicy_n: int = ONPOLICY_N,
+    onpolicy_k: int = ONPOLICY_K,
+    onpolicy_with_replay: bool = False,
 ) -> None:
     """Interactive path (`modal run`): an ephemeral app TIED TO THIS MACHINE'S SESSION. If the client sleeps,
     disconnects or exits, Modal cancels the chain, even with --detach. For unattended runs use `launch`."""
     params, opts = _make_args(stage, hf_user, round_idx, model_tag, smoke_per_tier, calib_per_tier, force, public,
                               stall_min, commit_min, timeout_min, batch_size, hold_min, trial_steps,
                               quick_per_tier, ood_base, ood_per_tier, ood_gsm8k_n, eval_ood,
-                              eval_base_seeds, model_family, val_base)
+                              eval_base_seeds, model_family, val_base, onpolicy_n, onpolicy_k,
+                              onpolicy_with_replay)
     print("[note] `modal run` is tied to this session; for an unattended run deploy and use "
           f"`python {PROJECT}/run_modal.py launch ...`", flush=True)
     orchestrate.remote(stage, params, force, opts)
