@@ -1,15 +1,17 @@
 #!/bin/bash
-# VM side of colab_runner.sh: base-model checks of one model family on a Colab GPU.
-#   1. environment: transformers 5.24.1 (the Halo image's version) on Colab's torch; versions to env.json
-#   2. model download (Hub, public weights, no token)
+# GPU side of colab_runner.sh (Colab VM) and pod_runner.sh (RunPod pod): base-model checks of one model family.
+#   1. environment: needs Python >= 3.11 and a CUDA torch >= 2.6 (transformers 5.24.1's floor), which it never
+#      replaces; installs transformers 5.24.1 (the Halo image's version) and accelerate 1.11 only when missing,
+#      with the installed torch pinned as a pip constraint; versions to env.json
+#   2. model download (Hub, public weights, no token; HF_HOME decides where)
 #   3. CPU tests that need torch: test_model_formats_torch.py, test_eval_fingerprints.py
 #   4. gpu_selfcheck.py --model-family FAMILY (continuous batching vs stock generate on the real weights)
 #   5. eval_inline_calc.py, base model, calculator off then on, seed 0, PER_TIER problems per tier
 # Every step writes its log and exit code to OUT; DONE marks the end. GPU memory is sampled to gpu_mem.csv.
 # Evaluation runs only when the parity sections of the self-check passed (EVAL_ON_GC_FAIL=1 overrides).
 #
-#   bash colab_remote.sh FAMILY OUT   (from the repo root's projects/inline_calc; env: PER_TIER, GC_MAX, GC_SMAX,
-#                                      BATCH, EVAL_ON_GC_FAIL)
+#   bash remote_checks.sh FAMILY OUT   (from the repo root's projects/inline_calc; env: PER_TIER, GC_MAX, GC_SMAX,
+#                                       BATCH, MAX_NEW (family budget when empty), EVAL_ON_GC_FAIL)
 set -u
 FAMILY="$1"
 OUT="$2"
@@ -17,9 +19,10 @@ PER_TIER="${PER_TIER:-2}"
 GC_MAX="${GC_MAX:-512}"
 GC_SMAX="${GC_SMAX:-256}"
 BATCH="${BATCH:-}"
+MAX_NEW="${MAX_NEW:-}"
 EVAL_ON_GC_FAIL="${EVAL_ON_GC_FAIL:-0}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-cd "$HERE"
+cd "$HERE" || exit 1
 mkdir -p "$OUT"
 export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
 ts() { date '+%F %T'; }
@@ -43,7 +46,38 @@ MODEL=$(python3 -c "from model_formats import get_format; print(get_format('$FAM
 KEY=$(python3 -c "from model_formats import get_format; print(get_format('$FAMILY').key_prefix)")
 mark "family $FAMILY model $MODEL key $KEY per_tier $PER_TIER"
 
-run pip pip install -q "transformers==5.24.1" "accelerate>=1.11.0,<1.12.0"
+PRE=$(python3 - <<'EOF'
+import sys
+if sys.version_info < (3, 11):
+    print(f"FAIL python {sys.version.split()[0]} < 3.11 (transformers 5.24.1 needs 3.11)"); raise SystemExit
+try:
+    import torch
+except Exception as e:
+    print(f"FAIL no torch ({e})"); raise SystemExit
+v = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+if v < (2, 6):
+    print(f"FAIL torch {torch.__version__} < 2.6 (transformers 5.24.1 needs 2.6)")
+elif not torch.cuda.is_available():
+    print(f"FAIL torch {torch.__version__} sees no CUDA GPU (cuda {torch.version.cuda})")
+else:
+    print(f"PASS torch=={torch.__version__}")
+EOF
+)
+mark "environment: $PRE"
+if [ "${PRE%% *}" != "PASS" ]; then
+  echo "env-fail" > "$OUT/DONE"
+  exit 1
+fi
+# Only what is missing: pip skips satisfied pins, and the constraint keeps the image's torch whatever happens.
+echo "${PRE#PASS }" > "$OUT/pip-constraints.txt"
+if python3 -c "
+import importlib.metadata as md, sys
+t = md.version('transformers'); a = tuple(int(x) for x in md.version('accelerate').split('.')[:2])
+sys.exit(0 if t == '5.24.1' and a == (1, 11) else 1)" 2>/dev/null; then
+  mark "transformers 5.24.1 and accelerate 1.11 already installed"
+else
+  run pip python3 -m pip install -q -c "$OUT/pip-constraints.txt" "transformers==5.24.1" "accelerate>=1.11.0,<1.12.0"
+fi
 python3 - > "$OUT/env.json" 2>&1 <<'EOF'
 import importlib.metadata as md, json, torch
 def ver(p):
@@ -93,7 +127,7 @@ fi
 
 for CALC in off on; do
   run "eval_$CALC" python3 eval_inline_calc.py --model-family "$FAMILY" --calc "$CALC" --seed 0 \
-    --per-tier "$PER_TIER" ${BATCH:+--batch-size "$BATCH"} \
+    --per-tier "$PER_TIER" ${BATCH:+--batch-size "$BATCH"} ${MAX_NEW:+--max-new-tokens "$MAX_NEW"} \
     --out-preds "$OUT/${KEY}_base_s0_${CALC}.jsonl" --out-json "$OUT/${KEY}_base_s0_${CALC}.json"
 done
 nvidia-smi > "$OUT/nvidia-smi.txt" 2>&1

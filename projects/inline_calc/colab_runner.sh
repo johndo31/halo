@@ -1,6 +1,6 @@
 #!/bin/bash
 # Base-model checks of one model family on a Google Colab GPU, driven from a local machine with the `colab` CLI:
-# GPU parity self-check (gpu_selfcheck.py) and a small calibration eval (calculator off and on), see colab_remote.sh.
+# GPU parity self-check (gpu_selfcheck.py) and a small calibration eval (calculator off and on), see remote_checks.sh.
 #
 # One session, exactly one GPU type (no fallback list). The session is created here and always stopped here: a cleanup
 # trap downloads whatever exists and stops the session on success, failure, the wall-time cap or Ctrl-C. Only the
@@ -11,7 +11,7 @@
 #
 # Env: FAMILY, GPU, LOCAL_OUT (required); SESSION (ic-FAMILY); MAX_RATE (15, units/hour: above it the session is
 # stopped right after it starts); WALL_MIN (90, minutes from session start); POLL_S (60); PER_TIER (2); GC_MAX (512);
-# GC_SMAX (256); BATCH (family default); EVAL_ON_GC_FAIL (0); COLAB (~/.local/bin/colab).
+# GC_SMAX (256); BATCH (family default); MAX_NEW (family budget); EVAL_ON_GC_FAIL (0); COLAB (~/.local/bin/colab).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
@@ -108,8 +108,8 @@ os.makedirs("$R/repo", exist_ok=True)
 os.makedirs("$ROUT", exist_ok=True)
 tarfile.open("$R.tgz").extractall("$R/repo")
 env = dict(os.environ, PER_TIER="${PER_TIER:-2}", GC_MAX="${GC_MAX:-512}", GC_SMAX="${GC_SMAX:-256}",
-           BATCH="${BATCH:-}", EVAL_ON_GC_FAIL="${EVAL_ON_GC_FAIL:-0}")
-cmd = "cd $R/repo/projects/inline_calc && bash colab_remote.sh $FAMILY $ROUT >> $ROUT/remote.log 2>&1"
+           BATCH="${BATCH:-}", MAX_NEW="${MAX_NEW:-}", EVAL_ON_GC_FAIL="${EVAL_ON_GC_FAIL:-0}")
+cmd = "cd $R/repo/projects/inline_calc && bash remote_checks.sh $FAMILY $ROUT >> $ROUT/remote.log 2>&1"
 subprocess.Popen(["bash", "-c", cmd], start_new_session=True, env=env, stdout=subprocess.DEVNULL,
                  stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
 print("LAUNCHED", cmd)
