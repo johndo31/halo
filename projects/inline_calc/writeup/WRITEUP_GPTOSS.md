@@ -168,6 +168,8 @@ On the main benchmark the calculator-on arm is ahead on every seed, but the pair
 
 The gain is in trigonometry on both sets. Stack-up is above 93% without help, and assembly stays near 26% either way.
 
+![Untrained gpt-oss-20b with the calculator off and on: 40 to 51 of 60 reworded problems and 62.2% to 69.6% on the main benchmark, with the gain in trig](../figures/fig_gptoss_calc.png)
+
 General maths is level. On 500 GSM8K problems the untrained model scores 94.8% without the calculator and 95.2% with it, at 283 and 279 tokens per correct answer.
 
 The calculator buys accuracy, not brevity and not trust. On the main benchmark the answers are about as long with it as without it: about 2,720 tokens per problem against about 2,850. Tokens per correct answer fall because more answers are correct. The model also keeps re-checking. Nearly nine in ten answers contain a re-check phrase with the calculator and without it, and the count per answer is no lower with the calculator on.
@@ -221,6 +223,8 @@ In the totals, no difference between `rft` and the untrained model is significan
 
 `rft` did not lose what `sft` lost. It also gained nothing.
 
+![Correct answers on 60 reworded problems: untrained 40 without and 51 with the calculator, template fine-tune 34, fine-tune on own best attempts 48](../figures/fig_gptoss_post.png)
+
 The same trained weights with the calculator off and on:
 
 | `rft` | calculator off | calculator on |
@@ -249,9 +253,13 @@ The trained model gains from the calculator as the untrained model does. Without
 
 So the level total on the main benchmark is a format gain on templated assembly problems set against a loss on trig. On the two fair tests, where the format gain cannot help, the trained model is level at best.
 
+![Main benchmark by tier with the calculator: assembly rises from 39 to 62 of 150, trig falls from 131 to 119, and the total stays level at 313 against 323 of 450](../figures/fig_gptoss_tiers.png)
+
 ### Why the second fine-tune changed so little
 
 The kept traces were the model's own behaviour at its shorter end. They were shorter than its average correct attempt, 1,659 generated tokens against 2,428, and they contained fewer re-check phrases, 3.3 per trace against 6.2 for all correct attempts. But they were not trusting traces. 304 of the 388 still contain at least one re-check phrase. The selection rule used a different count: repeated calculator expressions plus doubt words such as "wait", "actually" and "hmm". By that count the kept traces average 5.97 re-checks, against 14.7 for all correct attempts.
+
+![Re-check phrases per answer: 6.7 in all sampled attempts, 6.2 in the correct ones and 3.3 in the 388 kept traces; on the main benchmark the untrained model writes 6.86 and the trained model 7.10](../figures/fig_gptoss_rechecks.png)
 
 Three properties of the method made the push weak. The runs I have cannot separate them.
 
