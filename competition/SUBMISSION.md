@@ -6,7 +6,7 @@
 - Model: `openai/gpt-oss-20b`
 - Category (optimization tracks): not applicable (post-training track)
 - Reference row (optimization tracks): not applicable
-- Best-use tracks: `modal`
+- Best-use tracks: none
 - Team lead: @johndo31
 - Branch of the public fork that holds the final code: `ft-gpt-oss`
 

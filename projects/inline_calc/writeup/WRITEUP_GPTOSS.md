@@ -4,7 +4,7 @@ _An exact calculator fires inside the reasoning of gpt-oss-20b each time the mod
 
 _`openai/gpt-oss-20b`, Halo LoRA SFT on 388 of the model's own traces, 69 steps, about 5 minutes on one Modal B200. Sampled decoding, up to 30,000 new tokens per problem._
 
-**Team lead: Niklas (@johndo31)** · Track `ft-gpt-oss` · Best-use track `modal`
+**Team lead: Niklas (@johndo31)** · Track `ft-gpt-oss`
 
 Model: [Johndo3/inline-calc-gptoss-20b-rft](https://huggingface.co/Johndo3/inline-calc-gptoss-20b-rft) · Training data: [Johndo3/inline-calc-sft-gptoss-onpolicy](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gptoss-onpolicy) · Code: [github.com/johndo31/halo, branch ft-gpt-oss](https://github.com/johndo31/halo/tree/ft-gpt-oss)
 
