@@ -35,6 +35,7 @@ title: "Inline Calc on gpt-oss-20b: Where Off-Policy and On-Policy SFT Stop Help
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
+  Untrained gpt-oss-20b already gains from the inline calculator (40 -> 51/60 reworded). Templated SFT hurt OOD (34/60), and on-policy SFT stayed flat (48/60).
   projects/inline_calc/ adds an inline calculator to gpt-oss-20b: a deterministic Python evaluator fires each
   time the analysis channel ends in "expression =" (never inside <answer>, code or JSON) and writes the exact
   result as the next tokens. Untrained, the model already gains from it: 51 of 60 reworded geometry problems
