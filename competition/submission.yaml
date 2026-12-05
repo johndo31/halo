@@ -31,7 +31,7 @@ track: "ft-gemma"
 partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Gemma 4 E4B thinks briefly where an inline calculator does the arithmetic and at full length elsewhere"
+title: "Inline Calc on Gemma 4 E4B: Selective Thinking Compression via Self-Replay"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-

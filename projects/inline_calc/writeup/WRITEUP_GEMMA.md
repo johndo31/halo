@@ -1,4 +1,4 @@
-# Inline Calc on Gemma 4 E4B: Short Thinking Where a Calculator Does the Arithmetic, Normal Thinking Everywhere Else
+# Inline Calc on Gemma 4 E4B: Selective Thinking Compression via Self-Replay
 
 _An exact calculator fires inside the thinking of Gemma 4 E4B each time the model writes "expression =". After post-training with Halo, the same model solves 46.7% of held-out engineering-geometry problems with the calculator off and 97.6% with it on, at about 450 tokens per correct answer. The untrained model solves 51.8% and needs about 5,200. On GSM8K the trained model still scores 95.4% at its normal thinking length, level with the untrained model (93.6% with the calculator, 94.4% without). A first version, trained on calculator traces alone, reached 98.4% on geometry but fell to 83.0% on GSM8K. Mixing the model's own long answers to word problems into the training data fixed that._
 
