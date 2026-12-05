@@ -6,7 +6,7 @@ _`google/gemma-4-E4B-it`, Halo LoRA SFT, 214 steps, about 16 minutes on one Moda
 
 **Team lead: Niklas (@johndo31)** · Track `ft-gemma` · Best-use track `modal`
 
-Model: [Johndo3/inline-calc-gemma4-e4b-sftr2](https://huggingface.co/Johndo3/inline-calc-gemma4-e4b-sftr2) · Training data: [Johndo3/inline-calc-sft-gemma4e4b-replay](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gemma4e4b-replay) · Code: [github.com/johndo31/halo, branch ft-gemma](https://github.com/johndo31/halo/tree/ft-gemma) · X post: `<<X post URL>>`
+Model: [Johndo3/inline-calc-gemma4-e4b-sftr2](https://huggingface.co/Johndo3/inline-calc-gemma4-e4b-sftr2) · Training data: [Johndo3/inline-calc-sft-gemma4e4b-replay](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gemma4e4b-replay) · Code: [github.com/johndo31/halo, branch ft-gemma](https://github.com/johndo31/halo/tree/ft-gemma)
 
 ## The short answer
 
