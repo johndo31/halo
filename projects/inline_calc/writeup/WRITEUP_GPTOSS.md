@@ -215,7 +215,7 @@ Same prompts, sampling, budget and verifier as above. Here only the training dif
 In the totals, no difference between `rft` and the untrained model is significant:
 
 * **Reworded problems.** 48 of 60 against 51. 4 problems are solved only by the trained model and 7 only by the untrained one (p = 0.55).
-* **Main benchmark.** 71.8% against 69.6%. Per seed, the trained model is behind once and ahead twice: 10 against 15 (p = 0.42), 18 against 10 (p = 0.19), 22 against 15 (p = 0.32). Pooled over the three seeds, 33 problems are solved more often by the trained model and 25 less often (p = 0.36).
+* **Main benchmark.** 71.8% against 69.6%. Per seed, the trained model is behind once and ahead twice: 10 against 15 (p = 0.42), 18 against 10 (p = 0.18), 22 against 15 (p = 0.32). Pooled over the three seeds, 33 problems are solved more often by the trained model and 25 less often (p = 0.36).
 * **GSM8K.** 94.2% against 95.2% on 500 problems: 9 solved only by the trained model, 14 only by the untrained one (p = 0.40). Against the untrained model without the calculator, the model as shipped, it is 10 against 13 (p = 0.68).
 * **Length and re-checks.** Tokens per correct answer and re-check phrases per answer stay in the untrained model's range on both geometry sets. Two smaller signs point to less re-checking: on the reworded set the median fell from 6.5 to 3 while the mean stayed, and on validation the trained model wrote 6.25 re-check phrases per answer against 8.08. The main benchmark shows neither. On GSM8K the trained model writes about 10% fewer tokens per correct answer, 251 against 279.
 
