@@ -15,7 +15,7 @@ A small reasoning model can learn to shorten its thinking selectively: brief whe
 Three results support the claim:
 
 * **On geometry, short thinking is enough because the calculator does the arithmetic.** Same model, same weights, only the calculator differs. On 150 held-out problems over three seeds it scores 46.7% with the calculator off and 97.6% with it on. The untrained model with the calculator scores 51.8% and spends about 12 times as many tokens per correct answer.
-* **Trained on calculator traces alone, the model thinks briefly on everything.** That first model scored 98.4% on geometry. On GSM8K, which it never trained on, it fell from 94.4% to 83.0%, and its tokens per correct answer fell from 667 to 104.
+* **Trained on calculator traces alone, the model thinks briefly on everything.** That first model scored 98.4% on geometry. On GSM8K, which it never trained on, it fell from 93.6% to 83.0% with the calculator, and its tokens per correct answer fell from 681 to 108.
 * **Replaying the model's own reasoning keeps the long thinking where it is needed.** I added 600 of the untrained model's own correct answers to GSM8K training problems to the same training run. GSM8K comes back to 95.4% at 648 tokens per correct answer: on the same 500 problems the replay model solves 66 that the first model misses and misses 4 that it solves. Geometry holds at 97.6%. The model now thinks for 181 tokens on a geometry problem and for 398 on a word problem. Untrained, it thinks for 1,808 and 408.
 
 | calculator on | untrained | trained on calculator traces only | trained with replay |
