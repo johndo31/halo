@@ -161,11 +161,12 @@ optimization:
 finetune:
   checkpoint: "Johndo3/inline-calc-gemma4-e4b-sftr2"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: "projects/inline_calc/sft_gemma4_e4b.yaml"            # path of the Halo config you trained with
-                        # sftr2 trains this recipe with its dataset list replaced by the 1,800 mixed rows
-                        # (run_modal.py --model-family gemma-e4b --stage sft --model-tag sftr2 writes that copy;
-                        # the dataset cannot be set on the command line).
-  command: "python scripts/training/sft.py projects/inline_calc/sft_gemma4_e4b.yaml --num_train_epochs=2"           # the training command you ran. Its seed goes in result.seed.
+  recipe: "projects/inline_calc/sft_gemma4_e4b_replay.yaml"            # path of the Halo config you trained with
+                        # sft_gemma4_e4b.yaml with the 1,800 mixed rows and 2 epochs. run_modal.py trains the
+                        # same thing (--model-family gemma-e4b --stage sft --model-tag sftr2): it copies
+                        # sft_gemma4_e4b.yaml with the dataset list pointed at its local copy of those rows
+                        # and passes --num_train_epochs=2.
+  command: "python scripts/training/sft.py projects/inline_calc/sft_gemma4_e4b_replay.yaml"           # the training command you ran. Its seed goes in result.seed.
                         # Then: python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-<last step> --output_dir <merged>
   dataset: "https://huggingface.co/datasets/Johndo3/inline-calc-sft-gemma4e4b-replay"           # where your FULL training dataset is, on HuggingFace
                         # The 1,800 mixed rows (1,200 geometry + 600 replay); run_modal.py --stage replay
@@ -233,6 +234,7 @@ writeup: "https://huggingface.co/spaces/Johndo3/inline-calc-gemma-writeup"      
 artifacts:          # paths with logs, traces or profiles
   - "projects/inline_calc/results/gemma-4-e4b"
   - "projects/inline_calc/writeup/WRITEUP_GEMMA.md"
+  - "projects/inline_calc/writeup/WRITEUP_GEMMA.pdf"
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
   - {name: "Antigravity", model: "Neon"}

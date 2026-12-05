@@ -119,7 +119,7 @@ Halo is White Circle's open-source post-training framework. I ran its LoRA SFT (
 * **Attention.** E4B ships an audio tower whose attention has no SDPA path in transformers 5.24.1, the version in the Halo image, so the recipe trains with eager attention. The evaluator uses eager attention for the audio and vision towers only; they never run on text prompts.
 * **Merge.** Halo's `scripts/after_training/merge_peft_adapters.py` merges the adapter into the full checkpoint that is submitted.
 
-The replay variants train the same recipe on the mixed rows. Only the dataset path changes, plus `--num_train_epochs=2` for `sftr2`. The chosen variant, `sftr2`, took 214 steps and about 16 minutes on one RTX PRO 6000.
+The replay variants train the same recipe on the mixed rows. Only the dataset path changes, plus `--num_train_epochs=2` for `sftr2`. For `sftr2` both changes are in one file, `projects/inline_calc/sft_gemma4_e4b_replay.yaml`. The chosen variant, `sftr2`, took 214 steps and about 16 minutes on one RTX PRO 6000.
 
 ## Results
 
@@ -270,10 +270,10 @@ python projects/inline_calc/run_modal.py launch --model-family $F --stage ood --
 
 Each `launch` prints a call ID and returns. The run continues on Modal, and finished steps are skipped on a rerun.
 
-**Training without Modal, inside the Halo image:**
+**Training the submitted model without Modal, inside the Halo image:**
 
 ```bash
-python scripts/training/sft.py projects/inline_calc/sft_gemma4_e4b.yaml
+python scripts/training/sft.py projects/inline_calc/sft_gemma4_e4b_replay.yaml
 python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-<step> --output_dir <merged>
 ```
 
