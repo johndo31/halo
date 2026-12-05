@@ -227,7 +227,7 @@ artifacts:          # paths with logs, traces or profiles
   - "projects/inline_calc/writeup/WRITEUP_GPTOSS.md"
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
-  - {name: "Antigravity", model: "<<Antigravity model>>"}
+  - {name: "Antigravity", model: "Neon"}
 notes: >-
   projects/inline_calc/results/gpt-oss-20b/ holds one aggregate summary per model, calculator setting, test
   set and seed (base, the template sft, rft), and the on-policy manifest with the attempt, drop and
