@@ -1,0 +1,107 @@
+{
+  "model_family": "gemma-e4b",
+  "model": "google/gemma-4-E4B-it",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "max_new_tokens": 4096,
+    "calc": "off",
+    "seeds": [
+      0
+    ],
+    "eval_protocol": "inline-calc-eval-v4"
+  },
+  "prompts": {
+    "source": {
+      "repo": "openai/gsm8k",
+      "config": "main",
+      "split": "train",
+      "rows": 7473,
+      "sha": "dbfb8f4c1b8cd0a9"
+    },
+    "test_split": {
+      "rows": 1319,
+      "sha": "a33a0e39a23f140d"
+    },
+    "seed": 8000029,
+    "counts": {
+      "replay": 900,
+      "val": 200
+    },
+    "skipped": {
+      "test_exact": 0,
+      "train_duplicate": 0
+    },
+    "contamination": {
+      "normalization": "NFKC, lower case, non-alphanumerics to spaces, whitespace collapsed",
+      "exact_overlap": 0,
+      "reference_questions_checked": {
+        "test_split": 1319,
+        "ood_gsm8k_n100": 100,
+        "ood_gsm8k_n500": 500,
+        "replay_prompts": 900
+      },
+      "near_duplicates_replay_vs_test": {
+        "threshold": 0.8,
+        "pairs_above": 0,
+        "max_jaccard": 0.5862,
+        "pairs": []
+      },
+      "near_duplicates_val_vs_test": {
+        "threshold": 0.8,
+        "pairs_above": 0,
+        "max_jaccard": 0.1579,
+        "pairs": []
+      },
+      "near_duplicates_val_vs_replay": {
+        "threshold": 0.8,
+        "pairs_above": 0,
+        "max_jaccard": 0.2857,
+        "pairs": []
+      }
+    },
+    "code_sha": "f9e9a62b5bfa469d"
+  },
+  "counts": {
+    "sampled": 900,
+    "correct": 847,
+    "finished": 899,
+    "correct_and_finished": 847,
+    "unfinished": 1,
+    "wrong": 52,
+    "malformed_reasoning": 14,
+    "empty_reasoning": 0,
+    "empty_answer": 0,
+    "over_max_length": 0,
+    "usable": 833,
+    "kept": 600
+  },
+  "n_keep_requested": 600,
+  "short_of_n_keep": 0,
+  "max_length": 4096,
+  "geometry_rows": {
+    "path": "/mnt/halo/inline_calc/data-gemma4/sft_train.gemma4.jsonl",
+    "rows": 1200,
+    "sha": "fb32c3440ff7af09"
+  },
+  "mix_seed": 8000031,
+  "files": {
+    "replay_rows": {
+      "path": "/mnt/halo/inline_calc/data-gemma4e4b-replay/replay_train.gemma4e4b.jsonl",
+      "rows": 600,
+      "sha": "efa6cfa8da040697"
+    },
+    "mixed_rows": {
+      "path": "/mnt/halo/inline_calc/data-gemma4e4b-replay/sft_train_replay.gemma4e4b.jsonl",
+      "rows": 1800,
+      "sha": "f0bed993bfe94548"
+    }
+  },
+  "expected_sft_steps": {
+    "geometry_only_epochs_as_recipe": 216,
+    "mixed_epochs_as_recipe": 321,
+    "mixed_2_epochs": 214
+  },
+  "code_sha": "f9e9a62b5bfa469d"
+}

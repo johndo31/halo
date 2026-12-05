@@ -1,0 +1,176 @@
+{
+  "model": "google/gemma-4-E4B-it",
+  "calc": "off",
+  "split": "test",
+  "n_problems": 200,
+  "seeds": [
+    0
+  ],
+  "complete": true,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "max_new_tokens": 4096
+  },
+  "config": {
+    "protocol": "inline-calc-eval-v4",
+    "mode": "eval",
+    "model": "google/gemma-4-E4B-it",
+    "tokenizer": "google/gemma-4-E4B-it",
+    "calc": "off",
+    "calc_repeat_limit": null,
+    "gate_probe": null,
+    "split": "test",
+    "per_tier": 50,
+    "limit": null,
+    "problems": "471d618e6f8f71cf",
+    "max_new_tokens": 4096,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "records_source": "jsonl",
+    "model_family": "gemma-e4b",
+    "chat_template_sha": "f798c1d688e85e06"
+  },
+  "accuracy": {
+    "mean": 0.915,
+    "std": 0.0
+  },
+  "tokens_per_correct": {
+    "mean": 692.13,
+    "std": 0.0
+  },
+  "across_seeds": {
+    "n": {
+      "mean": 200,
+      "std": 0.0
+    },
+    "accuracy": {
+      "mean": 0.915,
+      "std": 0.0
+    },
+    "answer_format_ok_rate": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "finished_rate": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "hit_limit_rate": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "mean_think_tokens": {
+      "mean": 407.235,
+      "std": 0.0
+    },
+    "median_think_tokens": {
+      "mean": 348.0,
+      "std": 0.0
+    },
+    "mean_gen_tokens": {
+      "mean": 633.295,
+      "std": 0.0
+    },
+    "mean_sampled_tokens": {
+      "mean": 633.295,
+      "std": 0.0
+    },
+    "injected_token_fraction": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "tokens_per_correct": {
+      "mean": 692.13,
+      "std": 0.0
+    },
+    "sampled_tokens_per_correct": {
+      "mean": 692.13,
+      "std": 0.0
+    },
+    "recheck_rate": {
+      "mean": 0.065,
+      "std": 0.0
+    },
+    "mean_recheck_count": {
+      "mean": 0.105,
+      "std": 0.0
+    },
+    "calc_fires": {
+      "mean": 0,
+      "std": 0.0
+    },
+    "calc_fires_per_problem": {
+      "mean": 0,
+      "std": 0.0
+    },
+    "problems_with_calc_fire_rate": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "calc_suppressed_repeats": {
+      "mean": 0,
+      "std": 0.0
+    },
+    "problems_with_suppressed_repeat_rate": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "mean_verifier_reward": {
+      "mean": 0.915,
+      "std": 0.0
+    }
+  },
+  "per_seed": [
+    {
+      "n": 200,
+      "accuracy": 0.915,
+      "answer_format_ok_rate": 1.0,
+      "finished_rate": 1.0,
+      "hit_limit_rate": 0.0,
+      "mean_think_tokens": 407.235,
+      "median_think_tokens": 348.0,
+      "mean_gen_tokens": 633.295,
+      "mean_sampled_tokens": 633.295,
+      "injected_token_fraction": 0.0,
+      "tokens_per_correct": 692.13,
+      "sampled_tokens_per_correct": 692.13,
+      "recheck_rate": 0.065,
+      "mean_recheck_count": 0.105,
+      "calc_fires": 0,
+      "calc_fires_per_problem": 0,
+      "problems_with_calc_fire_rate": 0.0,
+      "calc_suppressed_repeats": 0,
+      "problems_with_suppressed_repeat_rate": 0.0,
+      "mean_verifier_reward": 0.915,
+      "seed": 0,
+      "by_tier": {
+        "gsm8k": {
+          "n": 200,
+          "accuracy": 0.915,
+          "answer_format_ok_rate": 1.0,
+          "finished_rate": 1.0,
+          "hit_limit_rate": 0.0,
+          "mean_think_tokens": 407.235,
+          "median_think_tokens": 348.0,
+          "mean_gen_tokens": 633.295,
+          "mean_sampled_tokens": 633.295,
+          "injected_token_fraction": 0.0,
+          "tokens_per_correct": 692.13,
+          "sampled_tokens_per_correct": 692.13,
+          "recheck_rate": 0.065,
+          "mean_recheck_count": 0.105,
+          "calc_fires": 0,
+          "calc_fires_per_problem": 0,
+          "problems_with_calc_fire_rate": 0.0,
+          "calc_suppressed_repeats": 0,
+          "problems_with_suppressed_repeat_rate": 0.0,
+          "mean_verifier_reward": 0.915
+        }
+      }
+    }
+  ],
+  "gate_probe": null
+}
