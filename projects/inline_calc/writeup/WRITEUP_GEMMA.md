@@ -157,7 +157,11 @@ Against the untrained model, the trained model with the calculator is more accur
 
 On the benchmark the replay model solves 97.6% against 51.8% and spends about 12 times fewer tokens per correct answer (449 against 5,209). The calculator alone changes little: the untrained model gains about two points on each seed and solves two more reworded problems. The gain comes from training the model to use it.
 
+![Geometry benchmark: the trained model scores 46.7% without the calculator and 97.6% with it, at 449 tokens per correct answer against 5,209 for the untrained model with the calculator](../figures/fig_gemma_benchmark.png)
+
 The benchmark shares its templates with the training data, so the reworded set is the fairer test of that gap, and there the result is mixed. The replay model solves 41 of 60 problems against 35 for the untrained model with the calculator, at about 15 times fewer tokens per correct answer. The difference in accuracy is not significant: 21 problems only the replay model solves, 15 only the untrained model (exact two-sided sign test, p = 0.41). It splits by tier. On reworded trig the replay model solves 24 of 30 against 7 (p = 0.0005). On reworded stack-up it solves 17 of 30 against 28 (p = 0.003). It thinks briefly there too, 129 thinking tokens against 1,092, and most of its errors are in the set-up of the expression, such as summing the wrong spacings, not in the arithmetic. What holds on new wording is the token saving and the trig gain, not a gain in overall accuracy.
+
+![Reworded problems by tier: the replay model gains on trig (24 of 30 against 7) and loses on stack-up (17 against 28); the totals, 41 against 35 of 60, are not significantly apart](../figures/fig_gemma_reworded.png)
 
 ### 2. Trained on calculator traces alone, the model thinks briefly on everything
 
@@ -192,6 +196,8 @@ The reference for the flag is the untrained model with the calculator off on GSM
 | traces-only model (`sft`) | 83.0% | 104 | 83.0% | 108 |
 | replay model | **94.6%** | 657 | **95.4%** | 648 |
 
+![GSM8K with the calculator: 93.6% correct untrained, 83.0% after training on traces alone, 95.4% with replay, at 681, 108 and 648 tokens per correct answer](../figures/fig_gemma_gsm8k.png)
+
 The regression is gone. The comparisons below are paired on the same 500 problems, with an exact two-sided sign test:
 
 | replay model against | calculator | only the replay model correct | only the other model correct | p |
@@ -212,6 +218,8 @@ The accuracy returns with the thinking length. This is the selective part of the
 | replay model | **181 (187)** | **398 (368)** |
 
 The traces-only model thinks about ten times less than the untrained model on geometry and five times less on word problems. The replay model keeps the first cut and gives back the second.
+
+![Mean thinking tokens per problem: the replay model thinks briefly on geometry (181 against 1,808 untrained) and at its normal length on GSM8K (398 against 408)](../figures/fig_gemma_post.png)
 
 **Geometry is kept on the benchmark.** With the calculator on, the replay model scores 97.6% at about 450 tokens per correct answer, against 98.4% at about 445 for the traces-only model. That is 439 against 443 of 450 answers.
 
