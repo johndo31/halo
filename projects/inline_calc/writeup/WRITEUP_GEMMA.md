@@ -4,7 +4,7 @@ _An exact calculator fires inside the thinking of Gemma 4 E4B each time the mode
 
 _`google/gemma-4-E4B-it`, Halo LoRA SFT, 214 steps, about 16 minutes on one Modal RTX PRO 6000. Sampled decoding, up to 30,000 new tokens per problem._
 
-**Team lead: Niklas (@johndo31)** · Track `ft-gemma` · Best-use track `modal`
+**Team lead: Niklas (@johndo31)** · Track `ft-gemma`
 
 Model: [Johndo3/inline-calc-gemma4-e4b-sftr2](https://huggingface.co/Johndo3/inline-calc-gemma4-e4b-sftr2) · Training data: [Johndo3/inline-calc-sft-gemma4e4b-replay](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gemma4e4b-replay) · Code: [github.com/johndo31/halo, branch ft-gemma](https://github.com/johndo31/halo/tree/ft-gemma)
 
