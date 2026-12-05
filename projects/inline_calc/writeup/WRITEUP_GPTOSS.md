@@ -6,7 +6,7 @@ _`openai/gpt-oss-20b`, Halo LoRA SFT on 388 of the model's own traces, 69 steps,
 
 **Team lead: Niklas (@johndo31)** · Track `ft-gpt-oss` · Best-use track `modal`
 
-Model: `<<HF model URL>>` · Training data: `<<HF dataset URL>>` · Code: `<<code URL>>` · X post: `<<X post URL>>`
+Model: [Johndo3/inline-calc-gptoss-20b-rft](https://huggingface.co/Johndo3/inline-calc-gptoss-20b-rft) · Training data: [Johndo3/inline-calc-sft-gptoss-onpolicy](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gptoss-onpolicy) · Code: [github.com/johndo31/halo, branch ft-gpt-oss](https://github.com/johndo31/halo/tree/ft-gpt-oss) · X post: `<<X post URL>>`
 
 ## The short answer
 
@@ -271,7 +271,7 @@ A stricter rule runs out of data where it matters. Requiring a correct attempt w
 
 ## How to reproduce
 
-Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`). Evaluation and trace sampling need one RTX PRO 6000 per run, the two SFT runs one B200. The code is in `projects/inline_calc/` of `<<code URL>>`.
+Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`). Evaluation and trace sampling need one RTX PRO 6000 per run, the two SFT runs one B200. The code is in `projects/inline_calc/` of [github.com/johndo31/halo, branch ft-gpt-oss](https://github.com/johndo31/halo/tree/ft-gpt-oss).
 
 **Score a model (one command):**
 
@@ -279,7 +279,7 @@ Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:black
 python projects/inline_calc/eval_inline_calc.py --model-family gpt-oss --model <MODEL> --calc on --batch-size 16
 ```
 
-`<MODEL>` is `openai/gpt-oss-20b` for the untrained model or `<<HF model URL>>` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process. `--calc off` gives the calculator-off arm. One seed of the untrained model with the calculator on took about 43 minutes on one RTX PRO 6000.
+`<MODEL>` is `openai/gpt-oss-20b` for the untrained model or `Johndo3/inline-calc-gptoss-20b-rft` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process. `--calc off` gives the calculator-off arm. One seed of the untrained model with the calculator on took about 43 minutes on one RTX PRO 6000.
 
 **The reworded set and GSM8K:**
 
@@ -344,7 +344,7 @@ How Modal was used:
 * **Its own app.** The sampling and `rft` work is deployed as a separate app, so it could start while other models' runs were live on another app. At one point 7 GPU containers and 5 orchestrators ran at once across the two apps, among them the three sampling workers of this track.
 * **Safe reruns.** Results and DONE markers sit on a Modal Volume with a config fingerprint: a relaunch skips finished work and refuses a changed config. Each step has a lock, a watchdog stops stalled steps, and outdated results are archived, not deleted.
 
-A short video shows the pipeline running three models at once: `<<Modal video URL>>`.
+A short video shows the pipeline running three models at once: https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4.
 
 ## Limits
 

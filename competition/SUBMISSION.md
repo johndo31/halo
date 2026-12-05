@@ -41,7 +41,7 @@
 ## How to reproduce
 
 ```bash
-python projects/inline_calc/eval_inline_calc.py --model-family gpt-oss --model <<HF model ID>> --calc on --batch-size 16
+python projects/inline_calc/eval_inline_calc.py --model-family gpt-oss --model Johndo3/inline-calc-gptoss-20b-rft --calc on --batch-size 16
 ```
 
 One GPU; measured on RTX 6000 PRO; about 147 minutes for the trained model (three seeds). `--calc off` gives the calculator-off arm, and `--model openai/gpt-oss-20b` scores the untrained model (`finetune.eval_command`). Training on one B200: `python scripts/training/sft.py projects/inline_calc/sft_gptoss_20b_onpolicy.yaml`, then `scripts/after_training/merge_peft_adapters.py` (`run_modal.py` also writes the released eos ids back into the merged checkpoint). The recipe trains on the Hub dataset `Johndo3/inline-calc-sft-gptoss-onpolicy`. The write-up (`projects/inline_calc/writeup/WRITEUP_GPTOSS.md`) lists the full Modal pipeline, including the `onpolicy` sampling stage.
