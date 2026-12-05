@@ -7,7 +7,7 @@
 - Category (optimization tracks): not applicable (post-training track)
 - Reference row (optimization tracks): not applicable
 - Best-use tracks: `modal`
-- Team lead: `<<author handle>>`
+- Team lead: @johndo31
 - Branch of the public fork that holds the final code: `ft-gemma`
 
 ## What changed and why
@@ -66,4 +66,4 @@ One GPU; measured on RTX 6000 PRO; about 5 minutes for the trained model (three 
 
 ## Acknowledgment
 
-- Rules read and accepted by: `<<author handle>>`, `<<date>>`
+- Rules read and accepted by: @johndo31, 2026-12-05
