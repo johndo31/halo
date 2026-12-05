@@ -280,8 +280,6 @@ My earlier experiments ran on a rented single-GPU machine that needed setup, wat
 
 A short video shows the pipeline running on Modal: [Modal video URL].
 
-`<<Lovable: add a line if the write-up is hosted there, else delete this line>>`
-
 ## Limits
 
 * **The calculator is code at inference time.** It is not in the weights. Running the trained model as intended needs the custom generation loop in this repository, or a plugin in other runtimes. The trained model depends on it, as section 1 shows.
