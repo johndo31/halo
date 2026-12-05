@@ -41,7 +41,7 @@ Reasoning models do exact arithmetic as text: on multi-step engineering geometry
 ## How to reproduce
 
 ```bash
-python projects/inline_calc/eval_inline_calc.py --model <<HF model ID>> --calc on --batch-size 32
+python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-sft --calc on --batch-size 32
 ```
 
 One GPU; measured on RTX 6000 PRO; about 5 minutes for the trained model (three seeds). `--calc off` gives the calculator-off arm, and `--model XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` scores the base model (`finetune.eval_command`). Training: `python scripts/training/sft.py projects/inline_calc/sft_mimo_9b.yaml`, then `scripts/after_training/merge_peft_adapters.py`. The training rows are the Hub dataset `Johndo3/inline-calc-sft`, written by `projects/inline_calc/generate_dataset.py`. The whole pipeline on Modal is `projects/inline_calc/run_modal.py`; the write-up (`projects/inline_calc/writeup/WRITEUP.md`) lists its commands.

@@ -72,7 +72,7 @@ base_commit: "2ffbfc15639dc288163214618e17a2e76d63c1fa"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python projects/inline_calc/eval_inline_calc.py --model <<HF model ID>> --calc on --batch-size 32"       # ONE command that reproduces your result
+  command: "python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-sft --calc on --batch-size 32"       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "RTX 6000 PRO"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -153,7 +153,7 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "<<HF model ID>>"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "Johndo3/inline-calc-mimo-9b-sft"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
   recipe: "projects/inline_calc/sft_mimo_9b.yaml"            # path of the Halo config you trained with
   command: "python scripts/training/sft.py projects/inline_calc/sft_mimo_9b.yaml"           # the training command you ran. Its seed goes in result.seed.
@@ -165,7 +165,7 @@ finetune:
                         # No model generated any data: the 1,200 problems and their traces are self-generated
                         # by the procedural geometry generator (generate_dataset.py, geo_bench.py, train_phrasing.py).
   eval_command: "python projects/inline_calc/eval_inline_calc.py --model <MODEL> --calc on --batch-size 32"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-                        # <MODEL> = XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B (base) or <<HF model ID>> (trained).
+                        # <MODEL> = XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B (base) or Johndo3/inline-calc-mimo-9b-sft (trained).
                         # Runs seeds 0 1 2 by default; --calc off gives the calculator-off arm.
   eval_data: "generated in-process: projects/inline_calc/geo_bench.py (test split, 150 problems) and projects/inline_calc/ood_eval.py (reworded set; GSM8K test split from openai/gsm8k)"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: "<<X post URL>>"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
@@ -178,8 +178,8 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: "Modal: all GPU work for this track ran on one RTX PRO 6000 ($3.39/h): the calibration runs, the Halo LoRA SFT run and merge, and every evaluation (four arms x 3 seeds on the main benchmark, the reworded set, GSM8K 500); about $45 of GPU time, paid from Modal credits. The pipeline is one deployed Modal app (projects/inline_calc/run_modal.py) whose steps run as detached, resumable function calls with config-fingerprinted DONE markers on a Modal Volume, a lock per step and a stall watchdog."          # which partner platforms you used, and for what
-  url: "<<partner URL>>"           # where to look at what you built, for example a demo
-  video: "<<Modal video URL>>"
+  url: "https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup"           # where to look at what you built, for example a demo
+  video: "https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4"
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
@@ -213,7 +213,7 @@ builds_on:          # anyone else's published work you reused. You only get cred
   - "GSM8K (openai/gsm8k, MIT): 500 test-split problems, evaluation only"
   - "Self-generated data: all training and benchmark problems come from the procedural geometry generator in projects/inline_calc/; no third-party training data"
   - "Own prior work: inline calculator and circuit-graft experiments 04, 07 and 09 in github.com/johndo31/model-surgery"
-writeup: "<<writeup URL>>"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and

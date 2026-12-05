@@ -6,7 +6,7 @@ _`XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B`, Halo LoRA SFT, 216 steps, about 25 minu
 
 **Team lead: Niklas (@johndo31)** · Track `ft-hf` · Best-use track `modal`
 
-Model: `<<HF model URL>>` · Training data: `<<HF dataset URL>>` · Code: `<<code URL>>` · X post: `<<X post URL>>`
+Model: [Johndo3/inline-calc-mimo-9b-sft](https://huggingface.co/Johndo3/inline-calc-mimo-9b-sft) · Training data: [Johndo3/inline-calc-sft](https://huggingface.co/datasets/Johndo3/inline-calc-sft) · Code: [github.com/johndo31/halo, branch ft-hf](https://github.com/johndo31/halo/tree/ft-hf) · X post: `<<X post URL>>`
 
 ## The short answer
 
@@ -207,7 +207,7 @@ The same doubt appears when the calculator is compiled into the weights. Tanmay 
 
 ## How to reproduce
 
-Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`) on one GPU. The code is in `projects/inline_calc/` of `<<code URL>>`.
+Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`) on one GPU. The code is in `projects/inline_calc/` of [github.com/johndo31/halo, branch ft-hf](https://github.com/johndo31/halo/tree/ft-hf).
 
 **Score a model (one command):**
 
@@ -215,7 +215,7 @@ Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:black
 python projects/inline_calc/eval_inline_calc.py --model <MODEL> --calc on --batch-size 32
 ```
 
-`<MODEL>` is a Hub ID or a merged local checkpoint: `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` for the base model, `<<HF model URL>>` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process, so no data file is read. `--calc off` gives the calculator-off arm. `--batch-size 32` fits the RTX PRO 6000 (96 GB) at the 30,000-token budget; this is also the code default. Runtime on one RTX PRO 6000, measured on Modal: about 2 minutes per seed and calculator setting for the trained model, and 40 to 140 minutes for the untrained model, whose answers run up to 30,000 tokens.
+`<MODEL>` is a Hub ID or a merged local checkpoint: `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` for the base model, `Johndo3/inline-calc-mimo-9b-sft` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process, so no data file is read. `--calc off` gives the calculator-off arm. `--batch-size 32` fits the RTX PRO 6000 (96 GB) at the 30,000-token budget; this is also the code default. Runtime on one RTX PRO 6000, measured on Modal: about 2 minutes per seed and calculator setting for the trained model, and 40 to 140 minutes for the untrained model, whose answers run up to 30,000 tokens.
 
 **The two out-of-distribution sets:**
 
@@ -235,7 +235,7 @@ python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --e
 python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30 --ood-gsm8k-n 500
 ```
 
-The SFT config reads the training rows from the Hub dataset `<<HF dataset URL>>`. Each `launch` prints a call ID and returns. The run continues on Modal, finished steps are skipped on a rerun, and `python projects/inline_calc/run_modal.py status <call-id>` shows progress.
+The SFT config reads the training rows from the Hub dataset [Johndo3/inline-calc-sft](https://huggingface.co/datasets/Johndo3/inline-calc-sft). Each `launch` prints a call ID and returns. The run continues on Modal, finished steps are skipped on a rerun, and `python projects/inline_calc/run_modal.py status <call-id>` shows progress.
 
 **The training steps without Modal, inside the Halo image:**
 
@@ -278,7 +278,7 @@ Own earlier work this builds on: experiments 04, 07 and 09 in [github.com/johndo
 
 My earlier experiments ran on a rented single-GPU machine that needed setup, watching and a manual stop; on Modal the same pipeline scaled to three models and parallel steps with no machine to manage.
 
-A short video shows the pipeline running on Modal: [Modal video URL].
+A short video shows the pipeline running on Modal: https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4.
 
 ## Limits
 
