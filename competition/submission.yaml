@@ -222,7 +222,9 @@ artifacts:          # paths with logs, traces or profiles
   - "projects/inline_calc/results/mimo-9b"
   - "projects/inline_calc/writeup/WRITEUP.md"
   - "projects/inline_calc/writeup/WRITEUP.pdf"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents:             # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
+  - {name: "Antigravity", model: "<<Antigravity model>>"}
 notes: >-
   projects/inline_calc/results/mimo-9b/ holds one aggregate summary per model, calculator setting, test set and
   seed (accuracy, per-tier accuracy, token counts, calculator fires and suppressed repeats); per-answer traces are
