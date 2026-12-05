@@ -1,4 +1,4 @@
-# Inline Calc on gpt-oss-20b: The Untrained Model Already Uses the Calculator, and Fine-Tuning Did Not Improve It
+# Inline Calc on gpt-oss-20b: Where Off-Policy and On-Policy SFT Stop Helping
 
 _An exact calculator fires inside the reasoning of gpt-oss-20b each time the model writes "expression =". Untrained, the model already gains from it: it solves 51 of 60 reworded engineering-geometry problems with the calculator and 40 without. Two fine-tunes with Halo did not improve on that. Training on short templated traces scored 97.6% on the benchmark that shares its templates and fell to 34 of 60 on the reworded problems. Training on the model's own best calculator-assisted attempts left the totals where they were: 48 of 60, with answers as long and as full of re-checks as before. This is a negative result. The submitted model is level with the untrained one, not better._
 

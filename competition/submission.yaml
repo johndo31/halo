@@ -31,7 +31,7 @@ track: "ft-gpt-oss"
 partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "An inline calculator in gpt-oss-20b's reasoning: the untrained model already gains, and fine-tuning on its own best traces did not improve it"
+title: "Inline Calc on gpt-oss-20b: Where Off-Policy and On-Policy SFT Stop Helping"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
