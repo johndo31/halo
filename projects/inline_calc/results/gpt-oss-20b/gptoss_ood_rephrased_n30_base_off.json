@@ -1,0 +1,216 @@
+{
+  "model": "openai/gpt-oss-20b",
+  "calc": "off",
+  "split": "test",
+  "n_problems": 60,
+  "seeds": [
+    0
+  ],
+  "complete": true,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "max_new_tokens": 30000
+  },
+  "config": {
+    "protocol": "inline-calc-eval-v4",
+    "mode": "eval",
+    "model": "openai/gpt-oss-20b",
+    "tokenizer": "openai/gpt-oss-20b",
+    "calc": "off",
+    "calc_repeat_limit": null,
+    "gate_probe": null,
+    "split": "test",
+    "per_tier": 50,
+    "limit": null,
+    "problems": "094aa700718a4095",
+    "max_new_tokens": 30000,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "test_set": "rephrased",
+    "ood_limit": 30,
+    "ood_sha": "263ff15112b1391f",
+    "model_family": "gpt-oss",
+    "chat_template_sha": "1129fcc54417dfe1"
+  },
+  "accuracy": {
+    "mean": 0.6667,
+    "std": 0.0
+  },
+  "tokens_per_correct": {
+    "mean": 3622.68,
+    "std": 0.0
+  },
+  "across_seeds": {
+    "n": {
+      "mean": 60,
+      "std": 0.0
+    },
+    "accuracy": {
+      "mean": 0.6667,
+      "std": 0.0
+    },
+    "answer_format_ok_rate": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "finished_rate": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "hit_limit_rate": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "mean_think_tokens": {
+      "mean": 2389.4833,
+      "std": 0.0
+    },
+    "median_think_tokens": {
+      "mean": 1744.0,
+      "std": 0.0
+    },
+    "mean_gen_tokens": {
+      "mean": 2415.1167,
+      "std": 0.0
+    },
+    "mean_sampled_tokens": {
+      "mean": 2415.1167,
+      "std": 0.0
+    },
+    "injected_token_fraction": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "tokens_per_correct": {
+      "mean": 3622.68,
+      "std": 0.0
+    },
+    "sampled_tokens_per_correct": {
+      "mean": 3622.68,
+      "std": 0.0
+    },
+    "recheck_rate": {
+      "mean": 0.85,
+      "std": 0.0
+    },
+    "mean_recheck_count": {
+      "mean": 5.5,
+      "std": 0.0
+    },
+    "calc_fires": {
+      "mean": 0,
+      "std": 0.0
+    },
+    "calc_fires_per_problem": {
+      "mean": 0,
+      "std": 0.0
+    },
+    "problems_with_calc_fire_rate": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "calc_suppressed_repeats": {
+      "mean": 0,
+      "std": 0.0
+    },
+    "problems_with_suppressed_repeat_rate": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "mean_verifier_reward": {
+      "mean": 0.7479,
+      "std": 0.0
+    }
+  },
+  "per_seed": [
+    {
+      "n": 60,
+      "accuracy": 0.6667,
+      "answer_format_ok_rate": 1.0,
+      "finished_rate": 1.0,
+      "hit_limit_rate": 0.0,
+      "mean_think_tokens": 2389.4833,
+      "median_think_tokens": 1744.0,
+      "mean_gen_tokens": 2415.1167,
+      "mean_sampled_tokens": 2415.1167,
+      "injected_token_fraction": 0.0,
+      "tokens_per_correct": 3622.68,
+      "sampled_tokens_per_correct": 3622.68,
+      "recheck_rate": 0.85,
+      "mean_recheck_count": 5.5,
+      "calc_fires": 0,
+      "calc_fires_per_problem": 0,
+      "problems_with_calc_fire_rate": 0.0,
+      "calc_suppressed_repeats": 0,
+      "problems_with_suppressed_repeat_rate": 0.0,
+      "mean_verifier_reward": 0.7479,
+      "seed": 0,
+      "by_tier": {
+        "stackup": {
+          "n": 30,
+          "accuracy": 0.9667,
+          "answer_format_ok_rate": 1.0,
+          "finished_rate": 1.0,
+          "hit_limit_rate": 0.0,
+          "mean_think_tokens": 1238.5,
+          "median_think_tokens": 691.0,
+          "mean_gen_tokens": 1254.1333,
+          "mean_sampled_tokens": 1254.1333,
+          "injected_token_fraction": 0.0,
+          "tokens_per_correct": 1297.38,
+          "sampled_tokens_per_correct": 1297.38,
+          "recheck_rate": 0.7667,
+          "mean_recheck_count": 3.4667,
+          "calc_fires": 0,
+          "calc_fires_per_problem": 0,
+          "problems_with_calc_fire_rate": 0.0,
+          "calc_suppressed_repeats": 0,
+          "problems_with_suppressed_repeat_rate": 0.0,
+          "mean_verifier_reward": 0.9667
+        },
+        "trig3d": {
+          "n": 30,
+          "accuracy": 0.3667,
+          "answer_format_ok_rate": 1.0,
+          "finished_rate": 1.0,
+          "hit_limit_rate": 0.0,
+          "mean_think_tokens": 3540.4667,
+          "median_think_tokens": 2683.5,
+          "mean_gen_tokens": 3576.1,
+          "mean_sampled_tokens": 3576.1,
+          "injected_token_fraction": 0.0,
+          "tokens_per_correct": 9753.0,
+          "sampled_tokens_per_correct": 9753.0,
+          "recheck_rate": 0.9333,
+          "mean_recheck_count": 7.5333,
+          "calc_fires": 0,
+          "calc_fires_per_problem": 0,
+          "problems_with_calc_fire_rate": 0.0,
+          "calc_suppressed_repeats": 0,
+          "problems_with_suppressed_repeat_rate": 0.0,
+          "mean_verifier_reward": 0.5291
+        }
+      }
+    }
+  ],
+  "gate_probe": null,
+  "test_set": {
+    "test_set": "rephrased",
+    "ood_sha": "263ff15112b1391f",
+    "source": "geo_bench test split (long-chain stackup and trig3d subtypes), numbers, gold answers and verifier unchanged, re-rendered by ood_eval.py",
+    "per_tier": 30,
+    "tiers": [
+      "stackup",
+      "trig3d"
+    ],
+    "renderers": {
+      "table": 17,
+      "memo": 14,
+      "spec_sheet": 9,
+      "reversed": 20
+    }
+  }
+}

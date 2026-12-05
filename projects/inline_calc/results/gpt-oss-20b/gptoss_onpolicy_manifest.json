@@ -1,0 +1,108 @@
+{
+  "model_family": "gpt-oss",
+  "model": "openai/gpt-oss-20b",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "max_new_tokens": 30000,
+    "calc": "on",
+    "calc_repeat_limit": 2,
+    "calc_semantics": "deg-angles-v2",
+    "eval_protocol": "inline-calc-eval-v4",
+    "seeds": [
+      [
+        0
+      ],
+      [
+        1
+      ],
+      [
+        2
+      ]
+    ]
+  },
+  "rollout_accuracy_per_seed": [
+    {
+      "mean": 0.725,
+      "std": 0.0
+    },
+    {
+      "mean": 0.72,
+      "std": 0.0
+    },
+    {
+      "mean": 0.6933,
+      "std": 0.0
+    }
+  ],
+  "prompts": {
+    "n": 600,
+    "seed": 8000041,
+    "source_rows": 1200,
+    "per_tier": {
+      "stackup": 200,
+      "trig3d": 200,
+      "assembly": 200
+    },
+    "prompt_styles": {
+      "colleague": 101,
+      "embedded": 47,
+      "inline": 41,
+      "numbered": 94,
+      "original": 175,
+      "reordered": 50,
+      "terse_note": 92
+    },
+    "code_sha": "d9371d31373d6649"
+  },
+  "selection": {
+    "rule": "valid rollouts only; fewest gen_tokens, then fewest rechecks, then lower seed",
+    "max_repeated_calc": 3,
+    "max_length": 16384
+  },
+  "counts": {
+    "prompts": 600,
+    "rollouts": 1800,
+    "correct": 1283,
+    "valid": 728,
+    "unfinished": 0,
+    "wrong": 517,
+    "malformed_reasoning": 0,
+    "empty_reasoning": 0,
+    "empty_answer": 0,
+    "recheck_cap": 468,
+    "lossy_render": 87,
+    "over_max_length": 0,
+    "prompts_with_correct": 515,
+    "prompts_covered": 388,
+    "prompts_lost_to_recheck_cap": 115,
+    "prompts_lost_to_length": 0,
+    "calc_unlocated": 0,
+    "coverage": 0.6467,
+    "coverage_by_tier": {
+      "stackup": 0.935,
+      "trig3d": 0.475,
+      "assembly": 0.53
+    },
+    "selected_mean_gen_tokens": 1659.0,
+    "selected_max_gen_tokens": 10772,
+    "correct_finished_mean_gen_tokens": 2428.3,
+    "selected_mean_recheck_count": 5.969
+  },
+  "files": {
+    "rft_rows": {
+      "path": "/mnt/halo/inline_calc/data-gptoss-onpolicy/rft_train.gptoss.jsonl",
+      "rows": 388,
+      "sha": "d77f2d675a90a9a3"
+    },
+    "selection": {
+      "path": "/mnt/halo/inline_calc/data-gptoss-onpolicy/rft_selection.gptoss.jsonl",
+      "sha": "0c41ce688ff89351"
+    }
+  },
+  "expected_sft_steps": {
+    "rft_epochs_as_recipe": 69
+  },
+  "code_sha": "d9371d31373d6649"
+}

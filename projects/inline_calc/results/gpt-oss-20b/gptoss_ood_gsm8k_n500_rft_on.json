@@ -1,0 +1,189 @@
+{
+  "model": "/mnt/halo/inline_calc/checkpoints/gptoss-rft-merged",
+  "calc": "on",
+  "split": "test",
+  "n_problems": 500,
+  "seeds": [
+    0
+  ],
+  "complete": true,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "max_new_tokens": 30000
+  },
+  "config": {
+    "protocol": "inline-calc-eval-v4",
+    "mode": "eval",
+    "model": "/mnt/halo/inline_calc/checkpoints/gptoss-rft-merged",
+    "tokenizer": "openai/gpt-oss-20b",
+    "calc": "on",
+    "calc_repeat_limit": 2,
+    "calc_semantics": "deg-angles-v2",
+    "gate_probe": null,
+    "split": "test",
+    "per_tier": 50,
+    "limit": null,
+    "problems": "55f4f479be9c7ff4",
+    "max_new_tokens": 30000,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "test_set": "gsm8k",
+    "ood_limit": 500,
+    "ood_sha": "263ff15112b1391f",
+    "model_family": "gpt-oss",
+    "chat_template_sha": "1129fcc54417dfe1"
+  },
+  "accuracy": {
+    "mean": 0.942,
+    "std": 0.0
+  },
+  "tokens_per_correct": {
+    "mean": 250.86,
+    "std": 0.0
+  },
+  "across_seeds": {
+    "n": {
+      "mean": 500,
+      "std": 0.0
+    },
+    "accuracy": {
+      "mean": 0.942,
+      "std": 0.0
+    },
+    "answer_format_ok_rate": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "finished_rate": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "hit_limit_rate": {
+      "mean": 0.0,
+      "std": 0.0
+    },
+    "mean_think_tokens": {
+      "mean": 223.094,
+      "std": 0.0
+    },
+    "median_think_tokens": {
+      "mean": 135.0,
+      "std": 0.0
+    },
+    "mean_gen_tokens": {
+      "mean": 236.308,
+      "std": 0.0
+    },
+    "mean_sampled_tokens": {
+      "mean": 230.6,
+      "std": 0.0
+    },
+    "injected_token_fraction": {
+      "mean": 0.0242,
+      "std": 0.0
+    },
+    "tokens_per_correct": {
+      "mean": 250.86,
+      "std": 0.0
+    },
+    "sampled_tokens_per_correct": {
+      "mean": 244.8,
+      "std": 0.0
+    },
+    "recheck_rate": {
+      "mean": 0.234,
+      "std": 0.0
+    },
+    "mean_recheck_count": {
+      "mean": 0.386,
+      "std": 0.0
+    },
+    "calc_fires": {
+      "mean": 1286,
+      "std": 0.0
+    },
+    "calc_fires_per_problem": {
+      "mean": 2.572,
+      "std": 0.0
+    },
+    "problems_with_calc_fire_rate": {
+      "mean": 0.894,
+      "std": 0.0
+    },
+    "calc_suppressed_repeats": {
+      "mean": 16,
+      "std": 0.0
+    },
+    "problems_with_suppressed_repeat_rate": {
+      "mean": 0.014,
+      "std": 0.0
+    },
+    "mean_verifier_reward": {
+      "mean": 0.942,
+      "std": 0.0
+    }
+  },
+  "per_seed": [
+    {
+      "n": 500,
+      "accuracy": 0.942,
+      "answer_format_ok_rate": 1.0,
+      "finished_rate": 1.0,
+      "hit_limit_rate": 0.0,
+      "mean_think_tokens": 223.094,
+      "median_think_tokens": 135.0,
+      "mean_gen_tokens": 236.308,
+      "mean_sampled_tokens": 230.6,
+      "injected_token_fraction": 0.02415,
+      "tokens_per_correct": 250.86,
+      "sampled_tokens_per_correct": 244.8,
+      "recheck_rate": 0.234,
+      "mean_recheck_count": 0.386,
+      "calc_fires": 1286,
+      "calc_fires_per_problem": 2.572,
+      "problems_with_calc_fire_rate": 0.894,
+      "calc_suppressed_repeats": 16,
+      "problems_with_suppressed_repeat_rate": 0.014,
+      "mean_verifier_reward": 0.942,
+      "seed": 0,
+      "by_tier": {
+        "gsm8k": {
+          "n": 500,
+          "accuracy": 0.942,
+          "answer_format_ok_rate": 1.0,
+          "finished_rate": 1.0,
+          "hit_limit_rate": 0.0,
+          "mean_think_tokens": 223.094,
+          "median_think_tokens": 135.0,
+          "mean_gen_tokens": 236.308,
+          "mean_sampled_tokens": 230.6,
+          "injected_token_fraction": 0.02415,
+          "tokens_per_correct": 250.86,
+          "sampled_tokens_per_correct": 244.8,
+          "recheck_rate": 0.234,
+          "mean_recheck_count": 0.386,
+          "calc_fires": 1286,
+          "calc_fires_per_problem": 2.572,
+          "problems_with_calc_fire_rate": 0.894,
+          "calc_suppressed_repeats": 16,
+          "problems_with_suppressed_repeat_rate": 0.014,
+          "mean_verifier_reward": 0.942
+        }
+      }
+    }
+  ],
+  "gate_probe": null,
+  "test_set": {
+    "test_set": "gsm8k",
+    "ood_sha": "263ff15112b1391f",
+    "source": "openai/gsm8k (config main, split test)",
+    "url": "https://huggingface.co/datasets/openai/gsm8k",
+    "license": "MIT",
+    "n": 500,
+    "subset_seed": 8000017,
+    "tol": 1e-06
+  }
+}
