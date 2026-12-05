@@ -6,7 +6,7 @@ _`XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B`, Halo LoRA SFT, 216 steps, about 25 minu
 
 **Team lead: Niklas (@johndo31)** · Track `ft-hf` · Best-use track `modal`
 
-Model: [Johndo3/inline-calc-mimo-9b-sft](https://huggingface.co/Johndo3/inline-calc-mimo-9b-sft) · Training data: [Johndo3/inline-calc-sft](https://huggingface.co/datasets/Johndo3/inline-calc-sft) · Code: [github.com/johndo31/halo, branch ft-hf](https://github.com/johndo31/halo/tree/ft-hf) · X post: `<<X post URL>>`
+Model: [Johndo3/inline-calc-mimo-9b-sft](https://huggingface.co/Johndo3/inline-calc-mimo-9b-sft) · Training data: [Johndo3/inline-calc-sft](https://huggingface.co/datasets/Johndo3/inline-calc-sft) · Code: [github.com/johndo31/halo, branch ft-hf](https://github.com/johndo31/halo/tree/ft-hf)
 
 ## The short answer
 
