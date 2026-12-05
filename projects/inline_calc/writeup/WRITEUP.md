@@ -26,7 +26,7 @@ Tokens per correct answer is the cost measure throughout: all tokens generated i
 
 ### The problem, measured in my own product
 
-I build an AI CAD tool. When a large reasoning model designs a part, it works out dimensions, angles and positions in its thinking, and every one of those numbers ends up in geometry. I counted what happens in those traces across 38 CAD designs (1,181 thinking blocks):
+I build an AI CAD tool. When a large reasoning model designs a part, it works out dimensions, angles and positions in its thinking, and every one of those numbers ends up in geometry. I counted what happens in those traces across 38 of my own test designs (1,181 thinking blocks):
 
 * **The calculator tool goes unused.** The model called the calculator tool 21 times. In the same traces it worked out roughly 3,200 checkable equations in its head.
 * **Almost everything the model writes is thinking.** 97% of the text is thinking, 36.4 times the visible answer.
@@ -35,7 +35,7 @@ I build an AI CAD tool. When a large reasoning model designs a part, it works ou
 
 A part that is 0.95 mm off does not fit. So the model pays for long thinking, has a calculator it does not call, and still gets numbers wrong.
 
-Only these aggregate figures come from that product. No prompt, trace or user data from it is in the training data, the benchmark or the repository.
+Only these aggregate figures come from that product. No customer data was analysed, and no prompt or trace from it is in the training data, the benchmark or the repository.
 
 ### The idea
 
