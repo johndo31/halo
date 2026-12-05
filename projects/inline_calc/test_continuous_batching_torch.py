@@ -335,7 +335,7 @@ class TestRunConfig(unittest.TestCase):
         args = argparse.Namespace(dump_offline_grpo=None, model="m", tokenizer="t", calc_repeat_limit=3,
                                   gate_probe=None, split="test", per_tier=None, limit=0, max_new_tokens=64,
                                   temperature=0.6, top_p=0.95, top_k=20, test_set="geo", ood_limit=None,
-                                  train_phrasing=False)
+                                  train_phrasing=False, records_jsonl=None, model_family="mimo")
         for calc, want in (("off", None), ("on", CALC_SEMANTICS), ("gate", CALC_SEMANTICS)):
             args.calc = calc
             cfg = ev.run_config(args, [])

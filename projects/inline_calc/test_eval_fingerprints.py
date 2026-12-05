@@ -7,11 +7,18 @@ calculator-on cases differ from WORK only by that one field. Other families add 
 `chat_template_sha`. Stops at the run config, before any model is loaded. Needs torch (imported by the evaluator) but no weights. Run from
 projects/inline_calc:
     python3 test_eval_fingerprints.py
+
+The values are those of the Halo image (Linux, glibc), where every result was produced: the configs stored in the
+result files give the same fingerprints (final_s0_sft_on: 1da7cb485e3feefc, final_s0_base_off: a3edaa726e711a68).
+On macOS the math library rounds the reference answers of a few trig problems differently in the last digit
+(test split: 4 of 150, for example 42.10279664402698 against ...699), which changes the problem digest and with it
+every fingerprint of a full problem set, so the test runs on Linux only.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import sys
 import unittest
 from typing import Any, Dict, List
 
@@ -25,11 +32,11 @@ CASES: Dict[str, List[str]] = {
     "rollouts": ["--model", "x", "--calc", "on", "--split", "train", "--per-tier", "150", "--num-generations", "8",
                  "--max-new-tokens", "8192", "--seeds", "101", "--dump-offline-grpo", "o.jsonl", "--train-phrasing"],
 }
-WORK = {"default": "a1a1d2ffa80ad915", "calc_off": "729e0dcddd425015", "sft_on": "3c93936b89210344",
-        "limit": "f0be0aaf57135de0", "rollouts": "7237e2ebadf28980"}
+WORK = {"default": "bfd045fdb0177878", "calc_off": "a3edaa726e711a68", "sft_on": "e28b515b7aa019d5",
+        "limit": "f0be0aaf57135de0", "rollouts": "c55e3a9ed9671b2d"}
 # After the calculator fix (CALC_SEMANTICS on calculator-on configs); calculator-off values equal WORK.
-CURRENT = {"default": "bbf01a510e0e466a", "calc_off": "729e0dcddd425015", "sft_on": "e694bb8d3b3a32ab",
-           "limit": "f0be0aaf57135de0", "rollouts": "345afb25b0dd16b8"}
+CURRENT = {"default": "68358d79d9b9d837", "calc_off": "a3edaa726e711a68", "sft_on": "1da7cb485e3feefc",
+           "limit": "f0be0aaf57135de0", "rollouts": "9832d6c8c2fafcd1"}
 
 
 class _Stop(Exception):
@@ -56,7 +63,7 @@ def run_config_of(argv: List[str]) -> Dict[str, Any]:
     return captured["cfg"]
 
 
-@unittest.skipUnless(HAVE_TORCH, "needs torch")
+@unittest.skipUnless(HAVE_TORCH and sys.platform == "linux", "needs torch, and the Linux math library (see the docstring)")
 class TestEvalFingerprints(unittest.TestCase):
     def test_mimo_fingerprints(self) -> None:
         from run_state import config_fingerprint
