@@ -135,6 +135,8 @@ ROOT = f"{VOL}/inline_calc"
 DATA = f"{ROOT}/data"
 CKPT = f"{ROOT}/checkpoints"
 EVALS = f"{ROOT}/evals"
+# Hub model cards: projects/inline_calc/model_cards/<repo name>/ (README.md, LICENSE files), baked into the image.
+MODEL_CARDS = f"{REPO}/{PROJECT}/model_cards"
 CONFIGS = f"{ROOT}/configs"
 MARKERS = f"{ROOT}/markers"
 SFT_DATA = f"{DATA}/sft_train.jsonl"  # written by the `data` stage
@@ -391,7 +393,8 @@ def _require_done(key: str, cfg: Dict[str, Any], what: str) -> None:
                            f"`--stage {key}` first and wait for it to complete.")
 
 
-def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_repo: Optional[str] = None) -> None:
+def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_repo: Optional[str] = None,
+            ignore_patterns: Optional[List[str]] = None) -> None:
     from huggingface_hub import HfApi  # noqa: PLC0415 - only in the image, not on the launching machine
 
     token = os.environ.get("HF_TOKEN")
@@ -400,12 +403,14 @@ def _upload(local: str, repo_id: str, repo_type: str, private: bool, path_in_rep
     api = HfApi(token=token)
     api.create_repo(repo_id, repo_type=repo_type, private=private, exist_ok=True)
     if Path(local).is_dir():
-        api.upload_folder(folder_path=local, repo_id=repo_id, repo_type=repo_type)
+        api.upload_folder(folder_path=local, repo_id=repo_id, repo_type=repo_type, ignore_patterns=ignore_patterns)
     else:
         api.upload_file(
             path_or_fileobj=local, path_in_repo=path_in_repo or Path(local).name, repo_id=repo_id, repo_type=repo_type
         )
-    print(f"Uploaded {local} -> {repo_type}:{repo_id}", flush=True)
+    if not private:  # create_repo(exist_ok=True) keeps an existing repo's visibility; --public must change it
+        api.update_repo_settings(repo_id, private=False, repo_type=repo_type)
+    print(f"Uploaded {local} -> {repo_type}:{repo_id} ({'private' if private else 'public'})", flush=True)
 
 
 # -------------------------------------------------------------------------------------------------
@@ -738,7 +743,15 @@ def publish(key: str, cfg: Dict[str, Any], force: bool, opts: Dict[str, Any]) ->
         raise RuntimeError(f"Missing {model_dir}")
     if not (Path(model_dir) / "tokenizer_config.json").exists():
         AutoTokenizer.from_pretrained(BASE_MODEL if fmt.is_mimo else fmt.base_model).save_pretrained(model_dir)
-    _upload(model_dir, f"{cfg['hf_user']}/{fmt.hf_model_prefix}-{cfg['model_tag']}", "model", cfg["private"])
+    name = f"{fmt.hf_model_prefix}-{cfg['model_tag']}"
+    card = Path(MODEL_CARDS) / name
+    if not (card / "README.md").is_file():
+        raise RuntimeError(f"Missing {card}/README.md: add the card under {PROJECT}/model_cards/ and redeploy")
+    repo_id = f"{cfg['hf_user']}/{name}"
+    # Weights first, into a private repo; the merge's stub README.md (tags: halo) and adapter config stay out.
+    # The card goes last, so --public makes the repo visible only once the card is in it.
+    _upload(model_dir, repo_id, "model", True, ignore_patterns=["README.md", "original_adapter_config/*", "training_provenance.json"])
+    _upload(str(card), repo_id, "model", cfg["private"])
     tag = cfg["model_tag"]
     pre = "" if fmt.is_mimo else f"{fmt.key_prefix}_"
     print(json.dumps({p.name: json.loads(p.read_text()).get("accuracy")
