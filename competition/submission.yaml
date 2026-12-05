@@ -234,7 +234,7 @@ artifacts:          # paths with logs, traces or profiles
   - "projects/inline_calc/writeup/WRITEUP_GEMMA.md"
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
-  - {name: "Antigravity", model: "<<Antigravity model>>"}
+  - {name: "Antigravity", model: "Neon"}
 notes: >-
   projects/inline_calc/results/gemma-4-e4b/ holds one aggregate summary per model, calculator setting, test
   set and seed (base, the traces-only sft, sftr2; validation also sftr), and the replay build manifest with
