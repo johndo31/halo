@@ -43,7 +43,7 @@
 ## How to reproduce
 
 ```bash
-python projects/inline_calc/eval_inline_calc.py --model-family gemma-e4b --model <<HF model ID>> --calc on
+python projects/inline_calc/eval_inline_calc.py --model-family gemma-e4b --model Johndo3/inline-calc-gemma4-e4b-sftr2 --calc on
 ```
 
 One GPU; measured on RTX 6000 PRO; about 5 minutes for the trained model (three seeds). `--calc off` gives the calculator-off arm, and `--model google/gemma-4-E4B-it` scores the untrained model (`finetune.eval_command`). Training: `python scripts/training/sft.py projects/inline_calc/sft_gemma4_e4b.yaml --num_train_epochs=2` with the recipe's dataset list replaced by the 1,800 mixed rows (`projects/inline_calc/run_modal.py --model-family gemma-e4b --stage sft --model-tag sftr2` writes that copy), then `scripts/after_training/merge_peft_adapters.py`. The replay rows, the contamination check and the mix come from `projects/inline_calc/replay_data.py`. The write-up (`projects/inline_calc/writeup/WRITEUP_GEMMA.md`) lists the full Modal pipeline.

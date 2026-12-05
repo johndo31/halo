@@ -6,7 +6,7 @@ _`google/gemma-4-E4B-it`, Halo LoRA SFT, 214 steps, about 16 minutes on one Moda
 
 **Team lead: Niklas (@johndo31)** · Track `ft-gemma` · Best-use track `modal`
 
-Model: `<<HF model URL>>` · Training data: `<<HF dataset URL>>` · Code: `<<code URL>>` · X post: `<<X post URL>>`
+Model: [Johndo3/inline-calc-gemma4-e4b-sftr2](https://huggingface.co/Johndo3/inline-calc-gemma4-e4b-sftr2) · Training data: [Johndo3/inline-calc-sft-gemma4e4b-replay](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gemma4e4b-replay) · Code: [github.com/johndo31/halo, branch ft-gemma](https://github.com/johndo31/halo/tree/ft-gemma) · X post: `<<X post URL>>`
 
 ## The short answer
 
@@ -229,7 +229,7 @@ So the same weights think briefly where the calculator does the arithmetic and a
 
 ## How to reproduce
 
-Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`) on one GPU. The code is in `projects/inline_calc/` of `<<code URL>>`.
+Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:blackwell-1.3.0`) on one GPU. The code is in `projects/inline_calc/` of [github.com/johndo31/halo, branch ft-gemma](https://github.com/johndo31/halo/tree/ft-gemma).
 
 **Score a model (one command):**
 
@@ -237,7 +237,7 @@ Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:black
 python projects/inline_calc/eval_inline_calc.py --model-family gemma-e4b --model <MODEL> --calc on
 ```
 
-`<MODEL>` is `google/gemma-4-E4B-it` for the untrained model or `<<HF model URL>>` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process. `--calc off` gives the calculator-off arm. Runtime on one RTX PRO 6000: about 5 minutes for the trained model and about 40 minutes for the untrained model, which thinks about ten times longer.
+`<MODEL>` is `google/gemma-4-E4B-it` for the untrained model or `Johndo3/inline-calc-gemma4-e4b-sftr2` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process. `--calc off` gives the calculator-off arm. Runtime on one RTX PRO 6000: about 5 minutes for the trained model and about 40 minutes for the untrained model, which thinks about ten times longer.
 
 **The reworded set and GSM8K:**
 
@@ -302,7 +302,7 @@ How Modal was used:
 * **Parallel variants.** `sftr` and `sftr2` trained in parallel in separate GPU containers and were validated in parallel. At one point the project ran 7 GPU containers and 5 orchestrators at once across two apps, with Gemma evaluations alongside gpt-oss runs.
 * **Safe reruns.** Results and DONE markers sit on a Modal Volume with a config fingerprint: a relaunch skips finished work and refuses a changed config. Each step has a lock, a watchdog stops stalled steps, and outdated results are archived, not deleted.
 
-A short video shows the pipeline running three models at once: `<<Modal video URL>>`.
+A short video shows the pipeline running three models at once: https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4.
 
 ## Limits
 
