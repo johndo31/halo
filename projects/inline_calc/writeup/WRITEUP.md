@@ -278,6 +278,8 @@ Own earlier work this builds on: experiments 04, 07 and 09 in [github.com/johndo
 
 My earlier experiments ran on a rented single-GPU machine that needed setup, watching and a manual stop; on Modal the same pipeline scaled to three models and parallel steps with no machine to manage.
 
+A short video shows the pipeline running on Modal: [Modal video URL].
+
 `<<Lovable: add a line if the write-up is hosted there, else delete this line>>`
 
 ## Limits
