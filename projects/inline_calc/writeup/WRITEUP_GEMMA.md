@@ -39,7 +39,7 @@ Gemma 4 E4B is one of the two edge-class models of the Gemma 4 family, with 4.5B
 
 ### The problem, measured in my own product
 
-I build an AI CAD tool. Across 38 CAD designs (1,181 thinking blocks), the large reasoning model behind it called its calculator tool 21 times and worked out roughly 3,200 checkable equations in its head. About 4 to 7% of those intermediate results were wrong, often by fractions of a millimetre, and 97% of the text was thinking. Only these aggregate figures come from that product. No prompt, trace or user data from it is in the training data, the benchmark or the repository.
+I build an AI CAD tool. Across 38 of my own test designs (1,181 thinking blocks), the large reasoning model behind it called its calculator tool 21 times and worked out roughly 3,200 checkable equations in its head. About 4 to 7% of those intermediate results were wrong, often by fractions of a millimetre, and 97% of the text was thinking. Only these aggregate figures come from that product. No customer data was analysed, and no prompt or trace from it is in the training data, the benchmark or the repository.
 
 ### The idea
 
