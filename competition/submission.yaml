@@ -226,6 +226,7 @@ writeup: "https://huggingface.co/spaces/Johndo3/inline-calc-gptoss-writeup"     
 artifacts:          # paths with logs, traces or profiles
   - "projects/inline_calc/results/gpt-oss-20b"
   - "projects/inline_calc/writeup/WRITEUP_GPTOSS.md"
+  - "projects/inline_calc/writeup/WRITEUP_GPTOSS.pdf"
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
   - {name: "Antigravity", model: "Neon"}

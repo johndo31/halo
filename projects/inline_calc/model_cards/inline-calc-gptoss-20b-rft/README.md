@@ -63,7 +63,7 @@ No difference in the totals is significant:
 
 * **Reworded set** (stack-up and trig test problems in four layouts never used in training; a fair test of training): 4 problems are solved only by this model and 7 only by the untrained model (p = 0.55).
 * **GSM8K:** 9 against 14 (p = 0.40). Against the untrained model as shipped, without the calculator: 10 against 13 (p = 0.68).
-* **Geometry benchmark** (held-out problems from the training generator): per seed 10 against 15 (p = 0.42), 18 against 10 (p = 0.19), 22 against 15 (p = 0.32); pooled over seeds, 33 problems solved more often by this model and 25 less often (p = 0.36).
+* **Geometry benchmark** (held-out problems from the training generator): per seed 10 against 15 (p = 0.42), 18 against 10 (p = 0.18), 22 against 15 (p = 0.32); pooled over seeds, 33 problems solved more often by this model and 25 less often (p = 0.36).
 
 By tier on the benchmark, two shifts cancel (found after the fact, so an observation, not a tested prediction). With the calculator, assembly rose from 39 to 62 of 150 answers, which is answer format: the verifier could not parse 27 of the untrained model's 150 assembly answers and 8 of this model's. Trig fell from 131 to 119 of 150 (p = 0.05), and validation agrees (34 against 45 of 50 trig problems, p = 0.003). On the reworded set, trig is 18 against 22 of 30 (p = 0.34).
 
