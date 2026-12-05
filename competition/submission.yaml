@@ -23,18 +23,36 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "ft-hf"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Post-training a reasoning model to trust an exact calculator inside its thinking"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Reasoning models do exact arithmetic as text: on multi-step engineering geometry,
+  MiMo-V2.6-Distill-Qwen-9B spends thousands of thinking tokens on hand-derived trig and tolerance
+  stack-ups and still gets numbers wrong. Attaching a calculator alone does not help, because the untrained
+  model distrusts the injected results and writes the same line again. projects/inline_calc/ adds an inline
+  calculator: a deterministic Python evaluator fires each time the thinking ends in "expression =" (never
+  inside <answer>, code or JSON) and writes the exact result as the next tokens, with a repeat guard and a
+  continuous-batching evaluator for all four arms (base/trained x calculator off/on). A Halo LoRA SFT run
+  (projects/inline_calc/sft_mimo_9b.yaml, 1,200 procedurally generated problems in seven prompt phrasings,
+  216 steps, about 25 minutes on one RTX PRO 6000, then merged) teaches the model to hand every calculation
+  to the calculator and accept the result. On 60 reworded problems in layouts never used in training, the
+  same trained model solves 13 with the calculator off and 51 with it on; the base model solves 38 without
+  the calculator and 30 with it. On the 150-problem held-out benchmark (3 seeds per arm) the trained model
+  with the calculator scores 99.3% at 415 tokens per correct answer, against 52.2% at 9,723 for the base
+  model without it. GSM8K (500 test problems) stays level: 86.8% for the trained model with the calculator,
+  87.0% for the base model without it. Halo change for an optional RL step: an optional, backward-compatible
+  completion_loss_mask for offline GRPO (halo/data/collators/offline_grpo.py,
+  halo/trainers/grpo/offline/{group_rows,pipeline_loss,trainer}.py) that keeps calculator-written tokens in
+  context but out of the loss; built and tested, no GRPO round has run yet. The submitted model is SFT only.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +72,12 @@ base_commit: "2ffbfc15639dc288163214618e17a2e76d63c1fa"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
+  command: "python projects/inline_calc/eval_inline_calc.py --model <<HF model ID>> --calc on --batch-size 32"       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "RTX 6000 PRO"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 5        # how long the command takes on that hardware
+                    # Trained model, calculator on, seeds 0 1 2: 1.3 to 1.9 minutes per seed on Modal.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +87,50 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "accuracy on 150 held-out engineering-geometry problems (50 stack-up, 50 trig, 50 assembly), mean of 3 seeds; baseline = base model as shipped (calculator off, its better arm), value = trained model with the inline calculator"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "% correct"
+  baseline: 52.2    # headline number WITHOUT your change (base commit, or the base model)
+                    # Base model with the calculator off (eval_command with --calc off). With the calculator
+                    # on, as in eval_command, it scores 49.6; both arms are in points.
+  value: 99.3       # the same WITH it
+  repeats: 3        # how many times you measured each side. At least 3.
+                    # Main benchmark: seeds 0, 1, 2 for every arm. The reworded set and GSM8K: seed 0 only.
+  seed: 42          # SFT seed (finetune.command); evaluation seeds are 0, 1 and 2 (see conditions)
+  conditions: "1x RTX 6000 PRO (Modal), bf16, eval seeds 0 1 2, max_new_tokens 30000, temperature 0.6, top-p 0.95, top-k 20, batch size 32 (continuous batching), calc_repeat_limit 2; only the single <answer> after the thinking is graded (+-0.01 mm stack-up, +-0.02 mm / +-0.05 deg trig, clash check on assembly); tokens per correct answer over 3 seeds is the mean of the per-seed values; reworded set and GSM8K: seed 0"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    # Main benchmark: 150 held-out problems, seeds 0 1 2 for every arm; % correct (mean of 3 seeds)
+    - {label: "held-out 150, % correct, calc off (base, as shipped) vs calc on (trained)", baseline: 52.2, value: 99.3}
+    - {label: "held-out 150, % correct, calc on (base) vs calc on (trained)", baseline: 49.6, value: 99.3}
+    - {label: "held-out 150, % correct, calc off (base) vs calc off (trained)", baseline: 52.2, value: 55.8}
+    - {label: "held-out 150, % correct, trained model only: calc off vs calc on", baseline: 55.8, value: 99.3}
+    - {label: "held-out 150, % correct, base model only: calc off vs calc on", baseline: 52.2, value: 49.6}
+    - {label: "held-out 150, seed 0, % correct, calc off (base) vs calc on (trained)", baseline: 54.7, value: 99.3}
+    - {label: "held-out 150, seed 1, % correct, calc off (base) vs calc on (trained)", baseline: 51.3, value: 99.3}
+    - {label: "held-out 150, seed 2, % correct, calc off (base) vs calc on (trained)", baseline: 50.7, value: 99.3}
+    - {label: "held-out 150, seed 0, % correct, calc on (base) vs calc on (trained)", baseline: 49.3, value: 99.3}
+    - {label: "held-out 150, seed 1, % correct, calc on (base) vs calc on (trained)", baseline: 50.7, value: 99.3}
+    - {label: "held-out 150, seed 2, % correct, calc on (base) vs calc on (trained)", baseline: 48.7, value: 99.3}
+    - {label: "held-out 150, tokens per correct answer, calc off (base) vs calc on (trained)", baseline: 9723, value: 415}
+    - {label: "held-out 150, tokens per correct answer, calc on (base) vs calc on (trained)", baseline: 14882, value: 415}
+    - {label: "held-out 150, tokens per correct answer, calc off (base) vs calc off (trained)", baseline: 9723, value: 739}
+    # Reworded: 60 problems (30 stack-up, 30 trig) in four layouts never used in training; seed 0; correct of 60
+    - {label: "reworded 60, correct of 60, calc off (base, as shipped) vs calc on (trained)", baseline: 38, value: 51}
+    - {label: "reworded 60, correct of 60, calc on (base) vs calc on (trained)", baseline: 30, value: 51}
+    - {label: "reworded 60, correct of 60, calc off (base) vs calc off (trained)", baseline: 38, value: 13}
+    - {label: "reworded 60, correct of 60, trained model only: calc off vs calc on", baseline: 13, value: 51}
+    - {label: "reworded 60, correct of 60, base model only: calc off vs calc on", baseline: 38, value: 30}
+    - {label: "reworded 60, tokens per correct answer, calc off (base) vs calc on (trained)", baseline: 8347, value: 245}
+    - {label: "reworded 60, tokens per correct answer, calc on (base) vs calc on (trained)", baseline: 21633, value: 245}
+    - {label: "reworded 60, tokens per correct answer, calc off (base) vs calc off (trained)", baseline: 8347, value: 960}
+    - {label: "reworded 60, total tokens on the 30 problems both solve, calc off (base) vs calc on (trained)", baseline: 100610, value: 5948}
+    # GSM8K: 500 test problems; seed 0; % correct
+    - {label: "GSM8K 500, % correct, calc off (base, as shipped) vs calc on (trained)", baseline: 87.0, value: 86.8}
+    - {label: "GSM8K 500, % correct, calc on (base) vs calc on (trained)", baseline: 87.0, value: 86.8}
+    - {label: "GSM8K 500, % correct, calc off (base) vs calc off (trained)", baseline: 87.0, value: 84.0}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,16 +153,22 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "<<HF model ID>>"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
+  recipe: "projects/inline_calc/sft_mimo_9b.yaml"            # path of the Halo config you trained with
+  command: "python scripts/training/sft.py projects/inline_calc/sft_mimo_9b.yaml"           # the training command you ran. Its seed goes in result.seed.
+                        # Then: python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-216 --output_dir <merged>
+  dataset: "https://huggingface.co/datasets/Johndo3/inline-calc-sft"           # where your FULL training dataset is, on HuggingFace
+                        # The Hub dataset sft_mimo_9b.yaml trains on.
+  dataset_code: "projects/inline_calc/generate_dataset.py"      # path of the code that generated it
   generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+                        # No model generated any data: the 1,200 problems and their traces are self-generated
+                        # by the procedural geometry generator (generate_dataset.py, geo_bench.py, train_phrasing.py).
+  eval_command: "python projects/inline_calc/eval_inline_calc.py --model <MODEL> --calc on --batch-size 32"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+                        # <MODEL> = XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B (base) or <<HF model ID>> (trained).
+                        # Runs seeds 0 1 2 by default; --calc off gives the calculator-off arm.
+  eval_data: "generated in-process: projects/inline_calc/geo_bench.py (test split, 150 problems) and projects/inline_calc/ood_eval.py (reworded set; GSM8K test split from openai/gsm8k)"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  post: "<<X post URL>>"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
@@ -120,9 +177,9 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
-  video: ""
+  used: "Modal: all GPU work for this track ran on one RTX PRO 6000 ($3.39/h): the calibration runs, the Halo LoRA SFT run and merge, and every evaluation (four arms x 3 seeds on the main benchmark, the reworded set, GSM8K 500); about $45 of GPU time, paid from Modal credits. The pipeline is one deployed Modal app (projects/inline_calc/run_modal.py) whose steps run as detached, resumable function calls with config-fingerprinted DONE markers on a Modal Volume, a lock per step and a stall watchdog."          # which partner platforms you used, and for what
+  url: "<<partner URL>>"           # where to look at what you built, for example a demo
+  video: "<<Modal video URL>>"
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
@@ -149,17 +206,39 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+builds_on:          # anyone else's published work you reused. You only get credit for what you add on top.
+  - "Halo (whitecircle/halo, competition branch 2ffbfc15): LoRA SFT and adapter merge; offline GRPO trainer extended with the loss mask"
+  - "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B (MIT): base model"
+  - "Qwen/Qwen3.5-9B (Apache-2.0): the model MiMo-V2.6-Distill-Qwen-9B is built on"
+  - "GSM8K (openai/gsm8k, MIT): 500 test-split problems, evaluation only"
+  - "Self-generated data: all training and benchmark problems come from the procedural geometry generator in projects/inline_calc/; no third-party training data"
+  - "Own prior work: inline calculator and circuit-graft experiments 04, 07 and 09 in github.com/johndo31/model-surgery"
+writeup: "<<writeup URL>>"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:          # paths with logs, traces or profiles
+  - "projects/inline_calc/results/mimo-9b"
+  - "projects/inline_calc/writeup/WRITEUP.md"
+  - "projects/inline_calc/writeup/WRITEUP.pdf"
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: >-
+  projects/inline_calc/results/mimo-9b/ holds one aggregate summary per model, calculator setting, test set and
+  seed (accuracy, per-tier accuracy, token counts, calculator fires and suppressed repeats); per-answer traces are
+  not committed. A copy of the write-up (markdown and PDF) is in projects/inline_calc/writeup/, its figures in
+  projects/inline_calc/figures/. The same calculator is entered with google/gemma-4-E4B-it in ft-gemma and with
+  openai/gpt-oss-20b in ft-gpt-oss, each on its own branch.
+limitations: >-
+  The calculator is code at inference time, not in the weights: running the model as intended needs the
+  custom generation loop in projects/inline_calc/ (or a runtime plugin), and with the calculator off the
+  trained model solves no trig problem. The main benchmark has three seeds for all four arms; the reworded
+  set and GSM8K have one. The main benchmark shares its generator with the training data, so part of the
+  base-vs-trained gap there is learned format; the 60-problem reworded set is the fairer comparison. The
+  GRPO loss mask is built and tested but no RL round has run; the submitted model is SFT only. The
+  continuous-batching evaluator is verified on transformers 5.24.1 (the Halo image). Scope: one model,
+  synthetic engineering geometry; a calculator called as a tool was not measured on this benchmark.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
