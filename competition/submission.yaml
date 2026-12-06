@@ -272,8 +272,8 @@ notes: >-
   minutes on the same GPU (214 steps, about 17 minutes with the merge).
   projects/inline_calc/results/gemma-4-e4b/ holds one aggregate summary per model, calculator setting, test
   set and seed (base, the traces-only sft, sftr2; validation also sftr), and the replay build manifest with
-  its counts and contamination check; per-answer traces are not committed. A copy of the write-up is in
-  projects/inline_calc/writeup/WRITEUP_GEMMA.md.
+  its counts and contamination check; per-answer traces are not committed. A copy of the write-up (markdown and PDF) is in
+  projects/inline_calc/writeup/, its figures in projects/inline_calc/figures/.
 limitations: >-
   Near-duplicates between the geometry benchmark and the training prompts. Measured by word-trigram Jaccard
   similarity on normalised text (the measure and the threshold, above 0.8, of the GSM8K contamination check
