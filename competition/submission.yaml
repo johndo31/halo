@@ -251,7 +251,7 @@ artifacts:          # paths with logs, traces or profiles
   - "projects/inline_calc/writeup/WRITEUP_GEMMA.pdf"
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
-  - {name: "Antigravity", model: "Neon"}
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
 notes: >-
   Three tracks, three different questions on one shared calculator runtime, one branch each. This entry
   (ft-gemma) asks: does self-replay keep a small model's general reasoning while its thinking is
