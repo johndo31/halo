@@ -4,13 +4,13 @@ _An exact calculator fires inside the thinking of Gemma 4 E4B each time the mode
 
 _`google/gemma-4-E4B-it`, Halo LoRA SFT, 214 steps, about 16 minutes on one Modal RTX PRO 6000. Sampled decoding, up to 30,000 new tokens per problem._
 
-**Team lead: Niklas (@johndo31)** · Track `ft-gemma`
+**Team lead: @johndo31** (Niklas) · Track `ft-gemma`
 
 Model: [Johndo3/inline-calc-gemma4-e4b-sftr2](https://huggingface.co/Johndo3/inline-calc-gemma4-e4b-sftr2) · Training data: [Johndo3/inline-calc-sft-gemma4e4b-replay](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gemma4e4b-replay) · Code: [github.com/johndo31/halo, branch ft-gemma](https://github.com/johndo31/halo/tree/ft-gemma)
 
 ## The short answer
 
-A small reasoning model can learn to shorten its thinking selectively: brief where an exact calculator does the arithmetic, as long as before where it has to reason for itself. The calculator is ordinary Python code: each time the model writes `expression =` in its thinking, it writes the exact result as the next tokens. Post-training with Halo teaches Gemma 4 E4B to write its calculations that way and to accept the result.
+The question of this entry: when a small model is trained to think briefly with a calculator, does replaying its own answers keep its general reasoning? It does. A small reasoning model can learn to shorten its thinking selectively: brief where an exact calculator does the arithmetic, as long as before where it has to reason for itself. The calculator is ordinary Python code: each time the model writes `expression =` in its thinking, it writes the exact result as the next tokens. Post-training with Halo teaches Gemma 4 E4B to write its calculations that way and to accept the result.
 
 Three results support the claim:
 
@@ -29,7 +29,7 @@ Three results support the claim:
 
 The replay model was chosen from two variants on validation data only, never on a test set.
 
-Tokens per correct answer is the cost measure throughout: all tokens generated in a test, wrong answers and calculator-written tokens included, divided by the number of correct answers.
+Tokens per correct answer is the cost measure throughout: all tokens generated in a test, wrong answers and calculator-written tokens included, divided by the number of correct answers. Over three seeds it is the mean of the three per-seed values.
 
 ## What I did and why
 
@@ -71,9 +71,9 @@ The two sets are shuffled into 1,800 rows, one third of them replay. The replay 
 
 **Contamination check.** Before any GPU starts, the replay questions are compared with the GSM8K test split on normalized text. No replay question matches any of the 1,319 test questions, including the 100- and 500-problem subsets I evaluate on. The highest word-trigram Jaccard similarity to a test question is 0.59, against a near-duplicate threshold of 0.8.
 
-### Two variants, chosen on validation data only
+### Two replay variants, chosen on validation data only
 
-I trained two variants on the 1,800 rows:
+I trained two replay variants on the 1,800 rows, `sftr` and `sftr2`. The table lists them below the first run, `sft`, which trained on the geometry rows alone:
 
 | model tag | training data | epochs | optimizer steps |
 |---|---|---|---|
@@ -110,16 +110,29 @@ Each comparison has four arms: the untrained model or a trained model, each with
 
 On the test sets, every answer in every arm finished within the budget. The longest took 7,139 tokens.
 
+**How close the test prompts are to the training prompts.** I compared every test prompt with all 1,800 training prompts by word-trigram Jaccard similarity on normalised text, the measure of the contamination check above, with the same near-duplicate threshold of 0.8.
+
+| test set | problems | above 0.8 | highest similarity | exact duplicates |
+|---|---|---|---|---|
+| geometry benchmark, stack-up | 50 | 0 | 0.750 | 0 |
+| geometry benchmark, trig | 50 | 0 | 0.700 | 0 |
+| geometry benchmark, assembly | 50 | 33 | 0.880 | 0 |
+| reworded | 60 | 0 | 0.117 | 0 |
+
+The assembly prompts are long specs from three generator templates, and their shared text dominates the measure: the closest pair differs in only 7 spans, all of them numbers. The numbers differ and no gold answer appears in two splits, but a model that has learned the template has learned most of an assembly prompt. So the low-overlap evidence for geometry is the reworded set and the stack-up and trig tiers of the benchmark, which result 1 reports on their own.
+
+The geometry validation split used for the choice between variants is a separate set of 150 problems that was never used in training. It comes from the same generator, and its assembly tier has the same template overlap (26 of 50 above 0.8).
+
 ## Post-training with Halo
 
-Halo is White Circle's open-source post-training framework. I ran its LoRA SFT (`scripts/training/sft.py`) with the recipe `projects/inline_calc/sft_gemma4_e4b.yaml`:
+Halo is White Circle's open-source post-training framework. I ran its LoRA SFT (`scripts/training/sft.py`). The recipe of the submitted model is `projects/inline_calc/sft_gemma4_e4b_replay.yaml`: the recipe of the traces-only run, `projects/inline_calc/sft_gemma4_e4b.yaml`, with the 1,800 mixed rows and 2 epochs. Both recipes share:
 
 * **LoRA.** Rank 64, alpha 128, learning rate 1e-4, seed 42, on the attention and MLP projections of the text tower only. The vision and audio towers stay frozen.
 * **Native chat format.** Gemma 4 keeps its reasoning in a thought channel inside the model turn: `<|channel>thought`, the reasoning, `<channel|>`, then the answer. The training rows carry the reasoning in `reasoning_content` and the answer in `content`, and Halo's Gemma 4 template (`gemma4-reasoning-effort.jinja`) renders them into that channel. Training, replay generation and evaluation all use this format, and the calculator trigger and the grader read the thought channel.
 * **Attention.** E4B ships an audio tower whose attention has no SDPA path in transformers 5.24.1, the version in the Halo image, so the recipe trains with eager attention. The evaluator uses eager attention for the audio and vision towers only; they never run on text prompts.
 * **Merge.** Halo's `scripts/after_training/merge_peft_adapters.py` merges the adapter into the full checkpoint that is submitted.
 
-The replay variants train the same recipe on the mixed rows. Only the dataset path changes, plus `--num_train_epochs=2` for `sftr2`. For `sftr2` both changes are in one file, `projects/inline_calc/sft_gemma4_e4b_replay.yaml`. The chosen variant, `sftr2`, took 214 steps and about 16 minutes on one RTX PRO 6000.
+The replay variants train `sft_gemma4_e4b.yaml` on the mixed rows. Only the dataset path changes, plus `--num_train_epochs=2` for `sftr2`. For `sftr2` both changes are written out in `sft_gemma4_e4b_replay.yaml`. The chosen variant, `sftr2`, took 214 steps and about 16 minutes on one RTX PRO 6000.
 
 ## Results
 
@@ -157,9 +170,19 @@ Against the untrained model, the trained model with the calculator is more accur
 
 On the benchmark the replay model solves 97.6% against 51.8% and spends about 12 times fewer tokens per correct answer (449 against 5,209). The calculator alone changes little: the untrained model gains about two points on each seed and solves two more reworded problems. The gain comes from training the model to use it.
 
+More than half of that gap is the assembly tier, and the assembly gain is mostly template fit: 33 of the 50 assembly test prompts are near-duplicates of a training prompt (see Evaluation), and the trained model solves the tier without the calculator. Without assembly, on the 100 stack-up and trig problems, where no test prompt is a near-duplicate, the gap is smaller and still large:
+
+| stack-up and trig only (3 seeds) | correct | tokens per correct answer |
+|---|---|---|
+| untrained, calculator off | 62.0% | 3,449 |
+| untrained, calculator on | 65.3% | 3,292 |
+| traces-only model, calculator on | 97.7% | 174 |
+| replay model, calculator off | 20.0% | 846 |
+| replay model, calculator on | **96.3%** | **176** |
+
 ![Geometry benchmark: the trained model scores 46.7% without the calculator and 97.6% with it, at 449 tokens per correct answer against 5,209 for the untrained model with the calculator](../figures/fig_gemma_benchmark.png)
 
-The benchmark shares its templates with the training data, so the reworded set is the fairer test of that gap, and there the result is mixed. The replay model solves 41 of 60 problems against 35 for the untrained model with the calculator, at about 15 times fewer tokens per correct answer. The difference in accuracy is not significant: 21 problems only the replay model solves, 15 only the untrained model (exact two-sided sign test, p = 0.41). It splits by tier. On reworded trig the replay model solves 24 of 30 against 7 (p = 0.0005). On reworded stack-up it solves 17 of 30 against 28 (p = 0.003). It thinks briefly there too, 129 thinking tokens against 1,092, and most of its errors are in the set-up of the expression, such as summing the wrong spacings, not in the arithmetic. What holds on new wording is the token saving and the trig gain, not a gain in overall accuracy.
+The stack-up and trig problems still come from the training generator and follow its templates, so the reworded set is the fairer test of that gap, and there the result is mixed. The replay model solves 41 of 60 problems against 35 for the untrained model with the calculator, at about 15 times fewer tokens per correct answer. The difference in accuracy is not significant: 21 problems only the replay model solves, 15 only the untrained model (exact two-sided sign test, p = 0.41). It splits by tier. On reworded trig the replay model solves 24 of 30 against 7 (p = 0.0005). On reworded stack-up it solves 17 of 30 against 28 (p = 0.003). It thinks briefly there too, 129 thinking tokens against 1,092, and most of its errors are in the set-up of the expression, such as summing the wrong spacings, not in the arithmetic. What holds on new wording is the token saving and the trig gain, not a gain in overall accuracy.
 
 ![Reworded problems by tier: the replay model gains on trig (24 of 30 against 7) and loses on stack-up (17 against 28); the totals, 41 against 35 of 60, are not significantly apart](../figures/fig_gemma_reworded.png)
 
@@ -277,16 +300,25 @@ python scripts/training/sft.py projects/inline_calc/sft_gemma4_e4b_replay.yaml
 python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-<step> --output_dir <merged>
 ```
 
+**The training data of the traces-only model.** `sft` is an ablation and is not submitted. Its dataset, `Johndo3/inline-calc-sft-gemma4`, stays private, and these commands regenerate it byte for byte (the `data` stage of the Modal pipeline above runs the same two scripts):
+
+```bash
+python projects/inline_calc/generate_dataset.py --out data/inline_calc_gemma4 --n-train 1200 --n-val 150 --n-test 150
+python projects/inline_calc/render_sft_data.py --model-family gemma --data-dir data/inline_calc_gemma4
+```
+
 CPU tests in the same folder cover the replay data, the contamination guard and the selection rule (`test_replay_data.py`) and the Gemma chat format (`test_model_formats.py`).
 
 ## Third-party materials
 
-| material | use | licence |
-|---|---|---|
-| [Halo](https://github.com/whitecircle/halo) by White Circle, `competition` branch | SFT, LoRA merge, Gemma 4 chat template | Halo License |
-| `google/gemma-4-E4B-it` | base model; it also wrote the replay answers | Apache 2.0 |
-| GSM8K (`openai/gsm8k`), training split | 600 questions as replay prompts, 200 for validation | MIT |
-| GSM8K (`openai/gsm8k`), test split | evaluation only, 500 problems | MIT |
+| material | version | use | licence |
+|---|---|---|---|
+| [Halo](https://github.com/whitecircle/halo) by White Circle, `competition` branch | commit `2ffbfc15`; image `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` (transformers 5.24.1) | SFT, LoRA merge, Gemma 4 chat template | Halo License |
+| `google/gemma-4-E4B-it` | snapshot `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` | base model; it also wrote the replay answers | Apache 2.0 |
+| GSM8K (`openai/gsm8k`), training split | config `main`, snapshot `740312add88f781978c0658806c59bc2815b9866` | 600 questions as replay prompts, 200 for validation | MIT |
+| GSM8K (`openai/gsm8k`), test split | the same config and snapshot | evaluation only, 500 problems | MIT |
+
+The code does not pin a revision of the base model or of GSM8K. The hashes are the snapshots used (Hugging Face cache of the runs).
 
 All geometry rows and test problems are generated by the code in `projects/inline_calc/`. The replay rows pair GSM8K training questions with answers written by the untrained Gemma 4 E4B. No other model generated any data. The trained model is released under Apache 2.0, the licence of its base model.
 
@@ -302,7 +334,7 @@ How Modal was used:
 * **Parallel variants.** `sftr` and `sftr2` trained in parallel in separate GPU containers and were validated in parallel. At one point the project ran 7 GPU containers and 5 orchestrators at once across two apps, with Gemma evaluations alongside gpt-oss runs.
 * **Safe reruns.** Results and DONE markers sit on a Modal Volume with a config fingerprint: a relaunch skips finished work and refuses a changed config. Each step has a lock, a watchdog stops stalled steps, and outdated results are archived, not deleted.
 
-A short video shows the pipeline running three models at once: https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4.
+A short video shows the pipeline running three models at once: [modal-halo-video.mp4](https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4).
 
 ## Limits
 
@@ -310,6 +342,6 @@ A short video shows the pipeline running three models at once: https://huggingfa
 * **The calculator is code at inference time.** It is not in the weights. Running the trained model as intended needs the generation loop in this repository, or a plugin in other runtimes.
 * **Replay prompt format.** The replay rows use the same instruction line as the GSM8K test prompt ("Give your final numeric answer inside <answer>...</answer>."). The questions are disjoint, but the replay-trained model has seen this instruction format and the traces-only model has not. Part of the GSM8K recovery may come from that.
 * **One kind of replay.** The replay rows are GSM8K-style word problems. Long thinking is measured as kept there, not in other domains.
-* **Same-generator benchmark.** The geometry benchmark shares its generator with the training data. Its problems are new but follow the same templates, so part of the gap to the untrained model is learned task format. The assembly tier shows this most clearly: the trained model solves it without the calculator. The reworded set is the fairer comparison, with 60 problems.
+* **Same-generator benchmark with near-duplicate assembly prompts.** The geometry benchmark shares its generator with the training data, and 33 of its 50 assembly prompts are near-duplicates of training prompts (word-trigram Jaccard above 0.8, no exact duplicate; see Evaluation). The assembly gain is mostly template fit: the trained model solves that tier without the calculator. It is more than half of the gap to the untrained model on the benchmark. The low-overlap evidence is the stack-up and trig tiers (no prompt above 0.8; 96.3% against 65.3%) and the reworded set, with 60 problems, where the gain is not significant.
 * **Seeds and sample sizes.** The reworded set, GSM8K and the validation runs have one seed each; the geometry benchmark has three for every arm. The choice was between two variants on 200 and 150 validation problems, and they ended one problem apart.
 * **Scope.** One model, synthetic engineering geometry, SFT only, evaluated on transformers 5.24.1. I did not measure a calculator called as a tool on this benchmark.

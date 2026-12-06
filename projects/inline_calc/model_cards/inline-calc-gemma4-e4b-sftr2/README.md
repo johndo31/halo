@@ -95,7 +95,7 @@ The assembly tier is solved without the calculator as well: it reflects the lear
 | untrained, calculator on | 51.8% (52.7 / 50.0 / 52.7) | about 5,100 to 5,300 | 35/60 (58.3%) | 4,347 |
 | **this model, calculator on** | **97.6%** (98.7 / 97.3 / 96.7) | **about 450** | **41/60 (68.3%)** | **294** |
 
-* **Geometry benchmark.** 97.6% against 51.8%, at about 12 times fewer tokens per correct answer (449 against 5,207). The benchmark shares its templates with the training data, so part of this gap is learned task format.
+* **Geometry benchmark.** 97.6% against 51.8%, at about 12 times fewer tokens per correct answer (449 against 5,209). The benchmark shares its templates with the training data, so part of this gap is learned task format. The assembly tier shows it most clearly: 33 of its 50 test prompts are near-duplicates of a training prompt (word-trigram Jaccard similarity above 0.8 on normalised text, highest 0.880, no exact duplicate), and this model solves it without the calculator. That gain is mostly template fit, and it is more than half of the gap. No stack-up or trig prompt is above 0.8 (highest 0.750 and 0.700); on those 100 problems alone this model scores 96.3% at 176 tokens per correct answer, against 65.3% at 3,292 for the untrained model with the calculator.
 * **Reworded set** (60 stack-up and trig test problems in four layouts never used in training; the fairer test). The accuracy difference is not significant: 21 problems are solved only by this model, 15 only by the untrained model with the calculator (exact two-sided sign test, p = 0.41). It splits by tier: on reworded trig this model solves 24 of 30 against 7 (p = 0.0005); on reworded stack-up it solves **17 of 30 against 28** (p = 0.003), worse than the untrained model. Tokens per correct answer are about 15 times lower. What holds on new wording is the token saving and the trig gain, not a gain in overall accuracy.
 
 ### 3. General maths and selective thinking
@@ -148,7 +148,7 @@ All arms use the same prompts, tokenizer, chat template, sampling, budget and ve
 * **The calculator is code at inference time.** Without it, trig accuracy on the benchmark is 0%. Other runtimes need a plugin that does what `calc_coprocessor.py` does.
 * **Replay prompt format.** The replay rows use the same answer instruction as the GSM8K test prompt; part of the GSM8K recovery may come from that.
 * **One kind of replay.** Long thinking is measured as kept on GSM8K-style word problems only.
-* **Same-generator benchmark.** The geometry benchmark shares its generator with the training data.
+* **Same-generator benchmark with near-duplicate assembly prompts.** The geometry benchmark shares its generator with the training data, and 33 of its 50 assembly prompts are near-duplicates of training prompts (word-trigram Jaccard above 0.8, no exact duplicate). The assembly gain is mostly template fit and is more than half of the gap to the untrained model on that benchmark. The low-overlap evidence is the stack-up and trig tiers (no prompt above 0.8) and the reworded set (highest 0.117), where the gain is not significant. The validation split is 150 further problems that were never used in training; its assembly tier has the same template overlap (26 of 50 above 0.8).
 * **Seeds and sample sizes.** The reworded set, GSM8K and validation have one seed each.
 * **Text only.** The vision and audio towers are unchanged from the base model and were not evaluated.
 

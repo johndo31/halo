@@ -1,7 +1,14 @@
 # Inline calc: an exact calculator inside the model's thinking
 
-Goal: fewer thinking tokens per correct answer on engineering arithmetic, at equal or better accuracy, for
-`XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` post-trained with Halo.
+Goal: fewer thinking tokens per correct answer on engineering arithmetic, at equal or better accuracy, for a
+reasoning model post-trained with Halo.
+
+This branch (`ft-gemma`) is the entry for track `ft-gemma`: base model `google/gemma-4-E4B-it` (`--model-family
+gemma-e4b`), model tag `sftr2`, published as `Johndo3/inline-calc-gemma4-e4b-sftr2`. Manifest:
+`competition/submission.yaml`; write-up: `writeup/WRITEUP_GEMMA.md`. The pipeline was built on
+`XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` (the entry of branch `ft-hf`), which stays the default model family, so the
+sections up to "Running on Modal" use MiMo in their examples; "Other models" and "Replay data (sftr)" cover this
+branch's model.
 
 ## What the "graft" is
 
@@ -36,10 +43,11 @@ version converted `X°` to radians everywhere, so the base models' angle sums go
 traces, evaluate exactly as before.
 
 The model is then fine-tuned with Halo (LoRA SFT) to write such expressions and to accept the injected results
-instead of re-checking them. The submitted model is this SFT model: model tag `sft`, merged checkpoint
-`inline_calc/checkpoints/sft-merged` on the Modal Volume, published as `Johndo3/inline-calc-mimo-9b-sft`. An
-offline GRPO round (with calculator tokens masked out of the loss) is implemented but has not been run; it is an
-optional next step (steps 5 to 7 below).
+instead of re-checking them. The submitted model of this branch is the Gemma 4 E4B replay model: model family
+`gemma-e4b`, model tag `sftr2`, merged checkpoint `inline_calc/checkpoints/gemma4e4b-sftr2-merged` on the Modal
+Volume, published as `Johndo3/inline-calc-gemma4-e4b-sftr2` (see "Replay data (sftr)"). The MiMo model (tag `sft`,
+`Johndo3/inline-calc-mimo-9b-sft`) is the entry of branch `ft-hf`. An offline GRPO round (with calculator tokens
+masked out of the loss) is implemented for MiMo but has not been run; it is not used in this entry.
 
 ## Pipeline
 
@@ -154,7 +162,13 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
 python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-sft --calc on    # trained, calc on
 ```
 
-On an RTX PRO 6000 add `--batch-size 32` (the evaluator's default is sized for a larger GPU).
+This branch's model takes `--model-family gemma-e4b` (the manifest's `eval_command`; batch size 24 is the default
+for the family):
+
+```bash
+python projects/inline_calc/eval_inline_calc.py --model-family gemma-e4b --model google/gemma-4-E4B-it --calc on                     # untrained, calc on
+python projects/inline_calc/eval_inline_calc.py --model-family gemma-e4b --model Johndo3/inline-calc-gemma4-e4b-sftr2 --calc on    # trained, calc on
+```
 
 - The test split (150 problems, 50 per tier) is generated in-process; no data file is read.
 - Sampling: temperature 0.6, top_p 0.95, top_k 20 (Qwen's thinking settings), seeds 0 1 2 (`--seed N` runs one).
@@ -196,16 +210,20 @@ The predictions JSONL also records the injected strings (`injected_text`) per pr
 GPU: RTX PRO 6000 (96 GB, $3.39/h on Modal; `hardware: RTX 6000 PRO` in `competition/submission.yaml`).
 Continuous batching runs 32 slots on it (table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`); the
 KV cache costs about 1 GB per sequence at 30k tokens, so batch 32 needs about 50 GB with the weights. The final
-eval (trained model 3 seeds, base model 1 seed, both arms) took about 2 hours; the base model thinks long, the
-trained model in a few hundred tokens. Smoke results and markers carry the GPU type in their names
+eval of MiMo ran three seeds for all four arms: about 1.5 minutes per seed for the trained model, and for the
+base model about 60 to 70 minutes per seed with the calculator and about 40 to 50 without it; the base model
+thinks long, the trained model in a few hundred tokens. Smoke results and markers carry the GPU type in their names
 (`smoke_n2_rtxpro6000_base_on`).
 
 ### Reported numbers: exact commands
 
 ```bash
-python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1   # main benchmark, 4 arms
-python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30   # rephrased 60, GSM8K 100
+F=gemma-e4b   # this branch's model; main benchmark, 4 arms, 3 seeds each, then rephrased 60 and GSM8K 500
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sftr2 --eval-base-seeds 3
+python projects/inline_calc/run_modal.py launch --model-family $F --stage ood --model-tag sftr2 --ood-base --ood-per-tier 30 --ood-gsm8k-n 500
 ```
+
+For MiMo (branch `ft-hf`) the same two commands run without `--model-family` and with `--model-tag sft`.
 
 `--stage eval` runs one step per (model, seed), both calculator arms: the trained model over seeds 0, 1, 2 and
 the base model over `--eval-base-seeds` seeds (1 to 3, default 3), into `evals/final_s<seed>_<tag>_<calc>.json`.
@@ -266,7 +284,7 @@ python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3  
 python projects/inline_calc/run_modal.py launch --stage sft-trial               # after data: 50 SFT steps + mini eval
 python projects/inline_calc/run_modal.py launch --stage sft                     # 216 steps (~25 min), then merge
 python projects/inline_calc/run_modal.py launch --stage quickeval --model-tag sft --quick-per-tier 15
-python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 3
 python projects/inline_calc/run_modal.py launch --stage publish --model-tag sft --hf-user Johndo3
 ```
 
@@ -329,7 +347,7 @@ list` no running GPU task, and the hold file should stop at a beat before `plann
 the hold file's beats continued through the sleep and ended with `completed: true`.
 
 **GPU type.** A deploy bakes `INLINE_CALC_GPU` into the functions, so each GPU type is its own app,
-`halo-inline-calc-mm-<gpu>` on this branch (default `halo-inline-calc-mm-rtxpro6000`; the submitted MiMo pipeline on `work` deploys `halo-inline-calc-<gpu>`). To use another GPU, deploy and launch with the
+`halo-inline-calc-mm-<gpu>` on this branch (default `halo-inline-calc-mm-rtxpro6000`; the submitted MiMo pipeline on `ft-hf` deploys `halo-inline-calc-<gpu>`). To use another GPU, deploy and launch with the
 same variable: `INLINE_CALC_GPU=H100 modal deploy ...`, then `INLINE_CALC_GPU=H100 python ... launch ...`.
 Launching a GPU type that is not deployed fails with a hint.
 
@@ -431,7 +449,7 @@ python projects/inline_calc/run_modal.py launch --model-family $F --stage data -
 python projects/inline_calc/run_modal.py launch --model-family $F --stage sft-trial
 python projects/inline_calc/run_modal.py launch --model-family $F --stage sft
 python projects/inline_calc/run_modal.py launch --model-family $F --stage quickeval --model-tag sft --quick-per-tier 15
-python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sft --eval-base-seeds 1
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sft --eval-base-seeds 3
 python projects/inline_calc/run_modal.py launch --model-family $F --stage publish --model-tag sft --hf-user Johndo3
 # locally, any family:
 python projects/inline_calc/eval_inline_calc.py --model-family gemma --model google/gemma-4-26B-A4B-it --calc on
@@ -495,8 +513,8 @@ LoRA r64, the same steps and learning rate as MiMo, and 4k rows.
 - **Gemma E4B.** Dense, plain single-GPU training. LoRA on the text tower's attention and MLP (a module regex);
   the vision and audio towers stay frozen.
 
-**Cost (estimates, not measured).** Each covers smoke, calib, data, sft-trial, sft, quickeval and eval with one
-base seed, at Modal list prices:
+**Cost (estimates made before the runs).** Each covers smoke, calib, data, sft-trial, sft, quickeval and eval with
+one base seed, at Modal list prices; the write-up's "Platforms used" section gives the measured spend of this entry:
 
 | model | estimate | note |
 | --- | --- | --- |
@@ -504,15 +522,10 @@ base seed, at Modal list prices:
 | Gemma 4 26B-A4B | ~$50-80 | at the 8k budget |
 | Gemma 4 E4B | ~$30-50 | |
 
-Run `smoke` and `calib` first: decode speed of these models on the RTX PRO 6000 has not been measured.
-
-**Not yet verified on a GPU:**
-
-- real-weight loading (gpt-oss MXFP4 dequantisation, the Gemma 4 vision/audio towers);
-- the B200 training path;
-- the batch sizes above.
-
-On the first load of a model, read rank 0's `LOAD REPORT` (agent-docs/models/adding-a-model.md).
+**Verified on a GPU since.** gpt-oss-20b and Gemma 4 E4B have run this pipeline end to end on Modal: real-weight
+loading (gpt-oss MXFP4 dequantisation, the Gemma 4 E4B towers), the B200 training path for gpt-oss and the batch
+sizes 16 and 24. Gemma 4 26B-A4B is not part of any submission. On the first load of a model, read rank 0's
+`LOAD REPORT` (agent-docs/models/adding-a-model.md).
 
 What the CPU tests do cover:
 
@@ -544,7 +557,8 @@ stages and tags are refused for it.
    own render are dropped, since Halo would drop them too. The first 600 kept rows in prompt order are used. If fewer
    are kept, all are used, and the manifest says how many. All 1,200 geometry rows plus these are shuffled with a
    fixed seed into `sft_train_replay.<prefix>.jsonl`.
-4. With `--hf-user`: the mixed rows go up as the private dataset `<hf-user>/inline-calc-sft-<prefix>-replay`
+4. With `--hf-user`: the mixed rows go up as the dataset `<hf-user>/inline-calc-sft-<prefix>-replay`, private
+   unless `--public` is passed
    (`inline-calc-sft-gemma4e4b-replay`, `inline-calc-sft-gptoss-replay`).
 
 Files are in `inline_calc/data-<prefix>-replay/` (`data-gemma4e4b-replay`, `data-gptoss-replay`): the prompts, the
@@ -560,7 +574,9 @@ n100 and n500 subsets. The same holds for the validation prompts, which also may
 Any overlap raises before a GPU starts. Word-trigram Jaccard pairs above 0.8 (replay vs test, validation vs test,
 validation vs replay) are reported in `prompts_manifest.json`.
 
-**Model tags.** Both train the family's recipe unchanged on the mixed rows, except for the dataset path:
+**Model tags.** Both train the family's recipe unchanged on the mixed rows, except for the dataset path. For the
+submitted Gemma model both changes (the 1,800 mixed rows, 2 epochs) are also written out in one file,
+`sft_gemma4_e4b_replay.yaml`, the manifest's `finetune.recipe`:
 
 | tag | epochs | steps (1,200 + 600 rows) | checkpoint |
 | --- | --- | --- | --- |
@@ -586,10 +602,10 @@ python projects/inline_calc/run_modal.py launch --model-family $F --stage quicke
 python projects/inline_calc/run_modal.py launch --model-family $F --stage val --model-tag base
 python projects/inline_calc/run_modal.py launch --model-family $F --stage val --model-tag sftr
 python projects/inline_calc/run_modal.py launch --model-family $F --stage val --model-tag sftr2
-# the reported numbers, for the picked tag (base arms already done are skipped):
-python projects/inline_calc/run_modal.py launch --model-family $F --stage ood --model-tag sftr --ood-gsm8k-n 500 --ood-per-tier 30
-python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sftr --eval-base-seeds 3
-python projects/inline_calc/run_modal.py launch --model-family $F --stage publish --model-tag sftr --hf-user Johndo3
+# the reported numbers, for the picked tag (`sftr2` for gemma-e4b; base arms already done are skipped):
+python projects/inline_calc/run_modal.py launch --model-family $F --stage ood --model-tag sftr2 --ood-gsm8k-n 500 --ood-per-tier 30
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sftr2 --eval-base-seeds 3
+python projects/inline_calc/run_modal.py launch --model-family $F --stage publish --model-tag sftr2 --hf-user Johndo3
 ```
 
 `ood` without `--ood-base`, `quickeval`, `sft` and `val` without `--val-base` lock only the tag's own steps, so two
@@ -656,8 +672,16 @@ python3 test_replay_plan.py       # with `modal`: replay / sftr / sftr2 / val pl
   procedurally generated positives (benchmark thinking lines) and negatives (code with `=`, assignments, prose),
   held out by problem, and reports held-out accuracy and false-positive rate. It has not been validated on a
   GPU; the default trigger (`--calc on`) is deterministic.
-- **Seeds.** The base model on the main benchmark and both OOD sets ran with one seed; the trained model on the
-  main benchmark with three.
+- **Seeds.** The main benchmark ran with three seeds for all four arms (base and trained model, calculator off and
+  on); the OOD sets and the validation sets with one.
+- **Near-duplicate assembly prompts.** By word-trigram Jaccard similarity on normalised text (the measure of
+  `replay_data.py`, near-duplicate above 0.8), 33 of the 50 assembly problems of the test split are near-duplicates
+  of one of the 1,800 training prompts (highest 0.880; the closest pair differs only in 7 numeric spans). No
+  stack-up or trig problem is (highest 0.750 and 0.700), there is no exact duplicate, and the reworded set is far
+  from every training prompt (highest 0.117). A gain on the assembly tier is therefore mostly template fit. On the 100 stack-up and trig problems alone the submitted model
+  scores 96.3% against 65.3% for the untrained model, both with the calculator (97.6% against 51.8% on all 150).
+  `--split val` gives a separate set of 150 problems that was never used in training; its assembly tier has the
+  same template overlap (26 of 50 above 0.8).
 - The benchmark is synthetic and narrow (AABB geometry, closed-form arithmetic); gains here say nothing about
   general reasoning.
 - **Batched generation is tied to the transformers version.** The continuous-batching backend (merging and

@@ -38,17 +38,22 @@ description: >-
   Selective thinking compression on Gemma 4 E4B: 97.6% on held-out geometry at 449 tokens per correct answer (about 12x fewer than the untrained model), while self-replay restores GSM8K from 83.0% to 95.4%.
   projects/inline_calc/ adds an inline calculator to Gemma 4 E4B: a deterministic Python evaluator fires each
   time the thought channel ends in "expression =" (never inside <answer>, code or JSON) and writes the exact
-  result as the next tokens. Halo LoRA SFT (projects/inline_calc/sft_gemma4_e4b.yaml: text tower only, Halo's
-  Gemma 4 reasoning template, eager attention) teaches the model to write its calculations that way and to
-  accept the result. Trained on 1,200 procedurally generated geometry traces alone, the model reached 98.4%
+  result as the next tokens. Halo LoRA SFT (text tower only, Halo's Gemma 4 reasoning template, eager
+  attention) teaches the model to write its calculations that way and to accept the result. Trained on 1,200 procedurally generated geometry traces alone, the model reached 98.4%
   on the geometry benchmark but fell from 94.4% to 83.0% on GSM8K, because it learned to think briefly on
   everything. The submitted model (sftr2) adds 600 replay rows to the same run: the untrained model's own
   correct answers to GSM8K training questions, checked against the GSM8K test split for exact and near
-  duplicates (none). 1,800 rows, 2 epochs, 214 steps, about 16 minutes on one RTX PRO 6000, then merged.
+  duplicates (none). 1,800 rows, 2 epochs, 214 steps, about 16 minutes on one RTX PRO 6000, then merged; the
+  recipe is projects/inline_calc/sft_gemma4_e4b_replay.yaml (sft_gemma4_e4b.yaml with the 1,800 mixed rows and
+  2 epochs).
   sftr2 was chosen over a 3-epoch variant on validation data only, by the fixed rule in
   projects/inline_calc/select_variant.py. On 150 held-out geometry problems (3 seeds) it scores 97.6% with
   the calculator at about 449 tokens per correct answer, against 51.8% at about 5,209 for the untrained
-  model with the calculator; the same weights score 46.7% with the calculator off. GSM8K (500 test
+  model with the calculator; the same weights score 46.7% with the calculator off. More than half of that gap
+  is the assembly tier, where 33 of the 50 prompts are near-duplicates of training prompts, so it is mostly
+  template fit (see limitations); on the 100 stack-up and trig problems alone the trained model scores
+  96.3% against 65.3%.
+  GSM8K (500 test
   problems) is 95.4% with the calculator, level with the untrained model (93.6% with it, 94.4% without),
   at the untrained model's thinking length (398 against 408 mean thinking tokens per problem). On 60
   reworded problems the gain is not significant (41 against 35, p = 0.41): trig rises from 7 to 24 of 30,
@@ -116,6 +121,15 @@ result:
     - {label: "held-out 150, tokens per correct answer, calc off (base) vs calc off (trained)", baseline: 5419, value: 939}
     - {label: "held-out 150, mean thinking tokens per problem, calc on (base) vs calc on (trained)", baseline: 1808, value: 181}
     - {label: "held-out 150, % correct, calc on, traces-only sft (not submitted) vs trained", baseline: 98.4, value: 97.6}
+    # Geometry benchmark by tier (mean of 3 seeds). Stack-up + trig only: the 100 problems with no near-duplicate of a
+    # training prompt (word-trigram Jaccard above 0.8). Assembly only: 33 of its 50 prompts are near-duplicates.
+    - {label: "held-out 150, stack-up + trig only (100 problems), % correct, calc on (base) vs calc on (trained)", baseline: 65.3, value: 96.3}
+    - {label: "held-out 150, stack-up + trig only (100 problems), % correct, calc off (base, as shipped) vs calc on (trained)", baseline: 62.0, value: 96.3}
+    - {label: "held-out 150, stack-up + trig only (100 problems), % correct, calc off (base) vs calc off (trained)", baseline: 62.0, value: 20.0}
+    - {label: "held-out 150, stack-up + trig only (100 problems), tokens per correct answer, calc on (base) vs calc on (trained)", baseline: 3292, value: 176}
+    - {label: "held-out 150, stack-up + trig only (100 problems), % correct, calc on, traces-only sft (not submitted) vs trained", baseline: 97.7, value: 96.3}
+    - {label: "held-out 150, assembly only (50 problems, template near-duplicates), % correct, calc on (base) vs calc on (trained)", baseline: 24.7, value: 100.0}
+    - {label: "held-out 150, assembly only (50 problems, template near-duplicates), % correct, calc off (base) vs calc off (trained)", baseline: 24.7, value: 100.0}
     # Reworded: 60 problems (30 stack-up, 30 trig) in four layouts never used in training; seed 0; correct of 60
     - {label: "reworded 60, correct of 60, calc on (base) vs calc on (trained)", baseline: 35, value: 41}
     - {label: "reworded 60, correct of 60, calc off (base, as shipped) vs calc on (trained)", baseline: 33, value: 41}
@@ -239,20 +253,47 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
   - {name: "Antigravity", model: "Neon"}
 notes: >-
+  Three tracks, three different questions on one shared calculator runtime, one branch each. This entry
+  (ft-gemma) asks: does self-replay keep a small model's general reasoning while its thinking is
+  compressed? ft-hf asks whether SFT can make a 9B reasoning model trust injected results
+  (XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B); ft-gpt-oss asks whether on-policy rejection-sampled SFT helps a
+  model that already uses the calculator (openai/gpt-oss-20b). The model, the training set (1,800 rows, 600
+  of them replay rows written by the untrained Gemma 4 E4B), the choice between variants on validation data
+  and the finding are specific to this branch. halo/ on this branch carries the optional
+  completion_loss_mask for offline GRPO from the ft-hf entry; it is unused in this entry, which trains with
+  SFT only. The training data of the traces-only ablation model sft (Johndo3/inline-calc-sft-gemma4, not
+  submitted) stays private; it is regenerated byte for byte by python
+  projects/inline_calc/generate_dataset.py --out data/inline_calc_gemma4 --n-train 1200 --n-val 150
+  --n-test 150 followed by python projects/inline_calc/render_sft_data.py --model-family gemma --data-dir
+  data/inline_calc_gemma4, or by python projects/inline_calc/run_modal.py launch --stage data
+  --model-family gemma-e4b --hf-user <HF_USER>. Rerun time on one RTX PRO 6000 (Modal, per seed of 150
+  problems, container start and model load included): about 1.7 minutes for the trained model with the
+  calculator and about 10 to 16 minutes for the untrained model, with or without it. Training took about 16
+  minutes on the same GPU (214 steps, about 17 minutes with the merge).
   projects/inline_calc/results/gemma-4-e4b/ holds one aggregate summary per model, calculator setting, test
   set and seed (base, the traces-only sft, sftr2; validation also sftr), and the replay build manifest with
   its counts and contamination check; per-answer traces are not committed. A copy of the write-up is in
-  projects/inline_calc/writeup/WRITEUP_GEMMA.md. The same calculator is entered with
-  XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B in ft-hf and with openai/gpt-oss-20b in ft-gpt-oss, each on its own
-  branch.
+  projects/inline_calc/writeup/WRITEUP_GEMMA.md.
 limitations: >-
+  Near-duplicates between the geometry benchmark and the training prompts. Measured by word-trigram Jaccard
+  similarity on normalised text (the measure and the threshold, above 0.8, of the GSM8K contamination check
+  of the training set), each test prompt against all 1,800 training prompts: 33 of the 50 assembly problems
+  are above 0.8 (highest 0.880), no stack-up or trig problem is (highest 0.750 and 0.700), and there is no
+  exact duplicate. The assembly prompts are long specs that share their template text; the closest pair
+  differs only in 7 numeric spans. The numbers and gold answers differ, but the assembly gain (24.7% to
+  100.0%, with the calculator and without it) is mostly template fit, and it is more than half of the headline gap. The low-overlap evidence is the
+  stack-up and trig subset of the benchmark (100 problems, none above 0.8: 65.3% for the untrained model
+  with the calculator, 96.3% for the trained model) and the 60 reworded problems (highest similarity
+  0.117), where the gain is not significant. The validation split behind the choice between variants
+  (--split val) is a separate set of 150 problems from the same generator that was never used in training;
+  its assembly tier has the same template overlap (26 of 50 above 0.8).
   New wording: on the 60 reworded problems the trained model solves 41, the traces-only model 46 and the
   untrained model with the calculator 35; neither difference is significant (p = 0.23 and p = 0.41), and on
   reworded stack-up both trained models are below the untrained model (17 and 19 of 30 against 28). The
   accuracy gain is shown on the template benchmark and on reworded trig, not on new wording overall. The
   calculator is code at inference time, not in the weights. The replay rows use the same instruction line
   as the GSM8K test prompt, so part of the GSM8K recovery may come from that format; the replay rows are
-  GSM8K-style word problems only. The geometry benchmark shares its generator with the training data. The
+  GSM8K-style word problems only. The
   reworded set, GSM8K and validation have one seed each; the two variants ended one validation problem
   apart. One model, synthetic engineering geometry, SFT only, transformers 5.24.1; a calculator called as a
   tool was not measured.
