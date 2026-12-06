@@ -3,6 +3,10 @@
 Goal: fewer thinking tokens per correct answer on engineering arithmetic, at equal or better accuracy, for
 `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` post-trained with Halo.
 
+This branch (`ft-hf`) is the entry for track `ft-hf`: base model `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B`, model tag
+`sft`, published as `Johndo3/inline-calc-mimo-9b-sft`. Manifest: `competition/submission.yaml`; write-up:
+`writeup/WRITEUP.md`.
+
 ## What the "graft" is
 
 It is not a set of weights. It is `calc_coprocessor.py`, a safe Python AST calculator (arithmetic, trig in
@@ -56,7 +60,7 @@ optional next step (steps 5 to 7 below).
 
 `run_modal.py` runs all of this on one Modal RTX PRO 6000 (stages below; `INLINE_CALC_GPU=<type>` picks another
 GPU type and adds a GPU tag to the smoke file names); see [Running on Modal](#running-on-modal) for resuming and
-monitoring. The SFT run takes 216 optimizer steps, about 25 minutes. Optional RL: round N > 1 of GRPO starts from
+monitoring. The SFT run takes 216 optimizer steps, about 15 minutes. Optional RL: round N > 1 of GRPO starts from
 round N-1's merged model and trains on its own `offline_grpo_r<N>.jsonl` (the launcher writes a per-round copy of
 the config, because Halo does not take `dataset` on the command line).
 
@@ -154,8 +158,6 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
 python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-sft --calc on    # trained, calc on
 ```
 
-On an RTX PRO 6000 add `--batch-size 32` (the evaluator's default is sized for a larger GPU).
-
 - The test split (150 problems, 50 per tier) is generated in-process; no data file is read.
 - Sampling: temperature 0.6, top_p 0.95, top_k 20 (Qwen's thinking settings), seeds 0 1 2 (`--seed N` runs one).
 - Budget: `--max-new-tokens 30000` (near the full context, so no cap decides the score). The report includes `hit_limit_rate`, so a cap that decides scores is visible.
@@ -196,15 +198,16 @@ The predictions JSONL also records the injected strings (`injected_text`) per pr
 GPU: RTX PRO 6000 (96 GB, $3.39/h on Modal; `hardware: RTX 6000 PRO` in `competition/submission.yaml`).
 Continuous batching runs 32 slots on it (table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`); the
 KV cache costs about 1 GB per sequence at 30k tokens, so batch 32 needs about 50 GB with the weights. The final
-eval (trained model 3 seeds, base model 1 seed, both arms) took about 2 hours; the base model thinks long, the
-trained model in a few hundred tokens. Smoke results and markers carry the GPU type in their names
+eval ran three seeds for all four arms: about 1.5 minutes per seed for the trained model, and for the
+base model about 60 to 70 minutes per seed with the calculator and about 40 to 50 without it; the base model
+thinks long, the trained model in a few hundred tokens. Smoke results and markers carry the GPU type in their names
 (`smoke_n2_rtxpro6000_base_on`).
 
 ### Reported numbers: exact commands
 
 ```bash
-python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1   # main benchmark, 4 arms
-python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30   # rephrased 60, GSM8K 100
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 3   # main benchmark, 4 arms, 3 seeds each
+python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30 --ood-gsm8k-n 500   # rephrased 60, GSM8K 500
 ```
 
 `--stage eval` runs one step per (model, seed), both calculator arms: the trained model over seeds 0, 1, 2 and
@@ -264,9 +267,9 @@ python projects/inline_calc/run_modal.py launch --stage smoke                   
 python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
 python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3  # generate, publish the SFT rows
 python projects/inline_calc/run_modal.py launch --stage sft-trial               # after data: 50 SFT steps + mini eval
-python projects/inline_calc/run_modal.py launch --stage sft                     # 216 steps (~25 min), then merge
+python projects/inline_calc/run_modal.py launch --stage sft                     # 216 steps (~15 min), then merge
 python projects/inline_calc/run_modal.py launch --stage quickeval --model-tag sft --quick-per-tier 15
-python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 3
 python projects/inline_calc/run_modal.py launch --stage publish --model-tag sft --hf-user Johndo3
 ```
 
@@ -418,8 +421,15 @@ python3 test_run_modal_locks.py   # with `modal` installed: locks, cancel order,
   procedurally generated positives (benchmark thinking lines) and negatives (code with `=`, assignments, prose),
   held out by problem, and reports held-out accuracy and false-positive rate. It has not been validated on a
   GPU; the default trigger (`--calc on`) is deterministic.
-- **Seeds.** The base model on the main benchmark and both OOD sets ran with one seed; the trained model on the
-  main benchmark with three.
+- **Seeds.** The main benchmark ran with three seeds for all four arms (base and trained model, calculator off and
+  on); both OOD sets with one.
+- **Near-duplicate assembly prompts.** By word-trigram Jaccard similarity on normalised text (NFKC, lower case,
+  non-alphanumerics to spaces; near-duplicate above 0.8), 33 of the 50 assembly problems of the test split are near-duplicates
+  of one of the 1,200 training prompts (highest 0.880; the closest pair differs only in 7 numeric spans). No
+  stack-up or trig problem is (highest 0.750 and 0.700), there is no exact duplicate, and the reworded set is far
+  from every training prompt (highest 0.117). A gain on the assembly tier is therefore mostly template fit.
+  `--split val` gives a separate set of 150 problems that was never used in training; its assembly tier has the
+  same template overlap (26 of 50 above 0.8).
 - The benchmark is synthetic and narrow (AABB geometry, closed-form arithmetic); gains here say nothing about
   general reasoning.
 - **Batched generation is tied to the transformers version.** The continuous-batching backend (merging and

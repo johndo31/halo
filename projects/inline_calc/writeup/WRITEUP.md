@@ -2,15 +2,15 @@
 
 _An exact calculator fires inside the thinking of MiMo-V2.6-Distill-Qwen-9B each time the model writes "expression =". Post-training with Halo teaches the model to hand its arithmetic over and accept the result. On engineering-geometry problems in wording it never saw in training, the same trained model solves 13 of 60 with the calculator off and 51 of 60 with it on._
 
-_`XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B`, Halo LoRA SFT, 216 steps, about 25 minutes on one Modal RTX PRO 6000. Sampled decoding, up to 30,000 new tokens per problem._
+_`XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B`, Halo LoRA SFT, 216 steps, about 15 minutes on one Modal RTX PRO 6000. Sampled decoding, up to 30,000 new tokens per problem._
 
-**Team lead: Niklas (@johndo31)** · Track `ft-hf` · Best-use track `modal`
+**Team lead: @johndo31** (Niklas) · Track `ft-hf` · Best-use track `modal`
 
 Model: [Johndo3/inline-calc-mimo-9b-sft](https://huggingface.co/Johndo3/inline-calc-mimo-9b-sft) · Training data: [Johndo3/inline-calc-sft](https://huggingface.co/datasets/Johndo3/inline-calc-sft) · Code: [github.com/johndo31/halo, branch ft-hf](https://github.com/johndo31/halo/tree/ft-hf)
 
 ## The short answer
 
-Teaching a reasoning model to trust an inline calculator makes it far more accurate and far shorter in its thinking on engineering geometry. The calculator is ordinary Python code that runs during generation. Each time the model writes `expression =` in its thinking, the code writes the exact result as the next tokens. Post-training with Halo teaches the model to write its calculations that way and to accept the result.
+The question of this entry: can supervised fine-tuning make a 9B reasoning model trust results that are injected into its thinking? It can. Teaching a reasoning model to trust an inline calculator makes it far more accurate and far shorter in its thinking on engineering geometry. The calculator is ordinary Python code that runs during generation. Each time the model writes `expression =` in its thinking, the code writes the exact result as the next tokens. Post-training with Halo teaches the model to write its calculations that way and to accept the result.
 
 Three results support the claim:
 
@@ -75,13 +75,13 @@ The prompts come in seven phrasings, and about 30% keep the generator's original
 
 ### Post-training with Halo
 
-Halo is White Circle's open-source post-training framework. I ran its LoRA SFT (`scripts/training/sft.py` with `projects/inline_calc/sft_mimo_9b.yaml`: rank 64, three epochs, learning rate 1e-4, seed 42). The run took 216 steps, about 25 minutes on one RTX PRO 6000. The adapter is then merged into a full checkpoint with Halo's `scripts/after_training/merge_peft_adapters.py`.
+Halo is White Circle's open-source post-training framework. I ran its LoRA SFT (`scripts/training/sft.py` with `projects/inline_calc/sft_mimo_9b.yaml`: rank 64, three epochs, learning rate 1e-4, seed 42). The run took 216 steps, about 15 minutes on one RTX PRO 6000. The adapter is then merged into a full checkpoint with Halo's `scripts/after_training/merge_peft_adapters.py`.
 
 ### A change to Halo: a per-token loss mask for offline GRPO
 
 Injected tokens are not the model's choices, so a reinforcement-learning loss should not credit or blame the model for them. I added an optional `completion_loss_mask` column to Halo's offline GRPO trainer: 0 on calculator-written tokens, 1 on sampled tokens. Masked tokens are left out of the loss and stay in the context, so later tokens still see the results. Rows without the column train exactly as before. The change is in `halo/data/collators/offline_grpo.py` and `halo/trainers/grpo/offline/` (`group_rows.py`, `pipeline_loss.py`, `trainer.py`), and the rollout writer in `eval_inline_calc.py` produces the mask.
 
-The mask is built and tested. The RL round itself has not been run yet. Every result below comes from SFT alone.
+The mask is implemented. The mask builder is unit-tested; the trainer path has no test yet, and no RL round has run. Every result below comes from SFT alone.
 
 ### Evaluation
 
@@ -104,6 +104,19 @@ Three test sets:
 | GSM8K: general word-problem maths | 500 | 1 |
 
 The four reworded layouts are a question-first spec sheet, a table, a reversed data list and a one-line memo. The numbers and the verifier are unchanged.
+
+**How close the test prompts are to the training prompts.** I compared every test prompt with all 1,200 training prompts by word-trigram Jaccard similarity on normalised text (NFKC, lower case, every run of non-alphanumeric characters to one space). A pair above 0.8 counts as a near-duplicate.
+
+| test set | problems | above 0.8 | highest similarity | exact duplicates |
+|---|---|---|---|---|
+| main benchmark, stack-up | 50 | 0 | 0.750 | 0 |
+| main benchmark, trig | 50 | 0 | 0.700 | 0 |
+| main benchmark, assembly | 50 | 33 | 0.880 | 0 |
+| reworded | 60 | 0 | 0.117 | 0 |
+
+The assembly prompts are long specs from three generator templates, and their shared text dominates the measure: the closest pair differs in only 7 spans, all of them numbers. The numbers differ and no gold answer appears in two splits, but a model that has learned the template has learned most of an assembly prompt. So the low-overlap evidence in this write-up is the reworded set and the stack-up and trig tiers of the main benchmark, and section 2 reports those two tiers on their own.
+
+`--split val` scores a separate set of 150 problems from the same generator that was never used in training. Its assembly tier has the same template overlap (26 of 50 above 0.8). I did not score it for this model.
 
 ## Results
 
@@ -161,7 +174,7 @@ I compare against the base model with the calculator off. That is the model as i
 
 Varied training wording is what made this transfer. An earlier SFT run on uniformly worded data scored 17 of 30 on a 30-problem version of this set; with the seven phrasings in the training data the score rose to 24 of 30 (both runs predate the angle fix).
 
-**Main benchmark.** The gap is larger on the held-out problems from the generator:
+**Main benchmark.** The gap is larger on the held-out problems from the generator, but most of it is template fit on the assembly tier, as the caveat below the table explains:
 
 | main benchmark (3 seeds) | correct | stack-up | trig | assembly | tokens per correct answer | finished within 30,000 tokens | repeats suppressed |
 |---|---|---|---|---|---|---|---|
@@ -172,7 +185,18 @@ Varied training wording is what made this transfer. An earlier SFT run on unifor
 
 Per seed, the base model scores 54.7%, 51.3% and 50.7% with the calculator off and 49.3%, 50.7% and 48.7% with it on.
 
-This table needs one caveat when comparing base and trained. Training and test problems come from the same generator. The test problems are new, but they follow the same templates, so part of the gap is learned task format. Assembly shows it most clearly: the trained model scores 98% with or without the calculator, so that tier is solved by training, not by the calculator. The reworded set above is the fairer test of the base-against-trained gap.
+This table needs one caveat when comparing base and trained. Training and test problems come from the same generator. The test problems are new, but they follow the same templates, and 33 of the 50 assembly test prompts are near-duplicates of a training prompt (see Evaluation). The assembly tier, 5% untrained against 98% trained, is therefore mostly template fit. The trained model also scores 98% there with or without the calculator, so that tier is solved by training, not by the calculator. It makes up most of the gap in the table.
+
+The same benchmark without the assembly tier, on the 100 stack-up and trig problems, where no test prompt is a near-duplicate:
+
+| stack-up and trig only (3 seeds) | correct | tokens per correct answer |
+|---|---|---|
+| base, calculator off | 75.7% | 6,901 |
+| base, calculator on | 72.0% | 10,912 |
+| trained, calculator off | 34.7% | 491 |
+| trained, calculator on | **100.0%** | **170** |
+
+On these two tiers the trained model with the calculator is still ahead: 100.0% against 72.0% for the base model with the same calculator and 75.7% without it. The reworded set above remains the fairer test of the base-against-trained gap, because its wording is new as well.
 
 ![Tokens per correct answer, four arms, both test sets](../figures/fig4_tokens_per_correct.png)
 
@@ -203,7 +227,7 @@ The repeat guard exists because of this. With the guard on, it still suppressed 
 ![The untrained model repeating a calculator line](../figures/fig5_loop.png)
 
 
-The same doubt appears when the calculator is compiled into the weights. Tanmay Sah's "A CPU Inside an LLM" (arXiv:2611.26450, code at [github.com/tradertanmay/circuit-grafting](https://github.com/tradertanmay/circuit-grafting)) documents it in `docs/KNOWN_BEHAVIOR.md`: after `100420 - 897635 =` the model continues `-797215? Wait compute: 1,420,`. The result was correct and the model questioned it anyway. His work makes the circuit part of the model. This project trains the model to trust the result. The two are complementary.
+The same doubt appears when the calculator is compiled into the weights. Tanmay Sah's "A CPU Inside an LLM" ([arXiv:2611.26450](https://arxiv.org/abs/2611.26450), code at [github.com/tradertanmay/circuit-grafting](https://github.com/tradertanmay/circuit-grafting)) documents it in `docs/KNOWN_BEHAVIOR.md`: after `100420 - 897635 =` the model continues `-797215? Wait compute: 1,420,`. The result was correct and the model questioned it anyway. His work makes the circuit part of the model. This project trains the model to trust the result. The two are complementary.
 
 ## How to reproduce
 
@@ -215,7 +239,7 @@ Everything runs in the public Halo image (`public.ecr.aws/whitecircle/halo:black
 python projects/inline_calc/eval_inline_calc.py --model <MODEL> --calc on --batch-size 32
 ```
 
-`<MODEL>` is a Hub ID or a merged local checkpoint: `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` for the base model, `Johndo3/inline-calc-mimo-9b-sft` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process, so no data file is read. `--calc off` gives the calculator-off arm. `--batch-size 32` fits the RTX PRO 6000 (96 GB) at the 30,000-token budget; this is also the code default. Runtime on one RTX PRO 6000, measured on Modal: about 2 minutes per seed and calculator setting for the trained model, and 40 to 140 minutes for the untrained model, whose answers run up to 30,000 tokens.
+`<MODEL>` is a Hub ID or a merged local checkpoint: `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` for the base model, `Johndo3/inline-calc-mimo-9b-sft` for the trained one. The command runs the 150 held-out problems over seeds 0, 1 and 2 with up to 30,000 new tokens. The test problems are generated in-process, so no data file is read. `--calc off` gives the calculator-off arm. `--batch-size 32` fits the RTX PRO 6000 (96 GB) at the 30,000-token budget; this is also the code default. Runtime on one RTX PRO 6000, measured on Modal: about 2 minutes per seed and calculator setting for the trained model, and about 40 to 70 minutes for the untrained model, whose answers run up to 30,000 tokens.
 
 **The two out-of-distribution sets:**
 
@@ -255,16 +279,18 @@ CPU tests for the benchmark, the verifier, the calculator, the phrasing split an
 
 ## Third-party materials
 
-| material | use | licence |
-|---|---|---|
-| [Halo](https://github.com/whitecircle/halo) by White Circle, `competition` branch | SFT, LoRA merge; offline GRPO trainer extended with the loss mask | Halo License |
-| `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` | base model | MIT |
-| `Qwen/Qwen3.5-9B` | the model MiMo-V2.6-Distill-Qwen-9B is built on | Apache-2.0 |
-| GSM8K (`openai/gsm8k`) | evaluation only, 500 test problems | MIT |
+| material | version | use | licence |
+|---|---|---|---|
+| [Halo](https://github.com/whitecircle/halo) by White Circle, `competition` branch | commit `2ffbfc15`; image `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` (transformers 5.24.1) | SFT, LoRA merge; offline GRPO trainer extended with the loss mask | Halo License |
+| `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` | snapshot `4ebd5043501b335f24e4968767f3995ab43e60a4` | base model | MIT |
+| `Qwen/Qwen3.5-9B` | not loaded directly | the model MiMo-V2.6-Distill-Qwen-9B is built on | Apache-2.0 |
+| GSM8K (`openai/gsm8k`) | config `main`, snapshot `740312add88f781978c0658806c59bc2815b9866` | evaluation only, 500 test problems | MIT |
+
+The code does not pin a revision of the base model or of GSM8K. The hashes are the snapshots used (Hugging Face cache of the runs).
 
 There is no third-party training data. All training and benchmark problems are generated by the code in `projects/inline_calc/`. The trained model is released under MIT, the licence of its base model.
 
-Own earlier work this builds on: experiments 04, 07 and 09 in [github.com/johndo31/model-surgery](https://github.com/johndo31/model-surgery). Related work cited above, not reused: Tanmay Sah, "A CPU Inside an LLM" (arXiv:2611.26450).
+Own earlier work this builds on: experiments 04, 07 and 09 in [github.com/johndo31/model-surgery](https://github.com/johndo31/model-surgery). Related work cited above, not reused: Tanmay Sah, "A CPU Inside an LLM" ([arXiv:2611.26450](https://arxiv.org/abs/2611.26450)).
 
 ## Platforms used
 
@@ -278,14 +304,14 @@ Own earlier work this builds on: experiments 04, 07 and 09 in [github.com/johndo
 
 My earlier experiments ran on a rented single-GPU machine that needed setup, watching and a manual stop; on Modal the same pipeline scaled to three models and parallel steps with no machine to manage.
 
-A short video shows the pipeline running on Modal: https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4.
+A short video shows the pipeline running on Modal: [modal-halo-video.mp4](https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4).
 
 ## Limits
 
 * **The calculator is code at inference time.** It is not in the weights. Running the trained model as intended needs the custom generation loop in this repository, or a plugin in other runtimes. The trained model depends on it, as section 1 shows.
 * **Seeds.** The main benchmark has three seeds for all four arms. The reworded set and GSM8K have one.
-* **Same-generator benchmark.** The main benchmark shares its generator with the training data (section 2). The reworded set is the fairer comparison, and it has 60 problems.
-* **RL not yet run.** The loss mask for offline GRPO is built and tested, but no RL round has been trained. The submitted model is SFT only.
+* **Same-generator benchmark with near-duplicate assembly prompts.** The main benchmark shares its generator with the training data, and 33 of its 50 assembly prompts are near-duplicates of training prompts (word-trigram Jaccard above 0.8, no exact duplicate; see Evaluation). The assembly gain is mostly template fit, and it is most of the base-against-trained gap on that benchmark. The low-overlap evidence is the stack-up and trig tiers (no prompt above 0.8; 100.0% against 72.0%, section 2) and the reworded set, which has 60 problems.
+* **RL not yet run.** The loss mask for offline GRPO is implemented and its mask builder is unit-tested. The trainer path has no test yet, and no RL round has run. The submitted model is SFT only.
 * **Evaluator and library version.** The continuous-batching evaluator is verified on transformers 5.24.1, the version in the Halo image.
 * **Scope.** One model, synthetic engineering geometry. I did not measure a calculator called as a tool on this benchmark.
 

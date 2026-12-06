@@ -43,16 +43,20 @@ description: >-
   inside <answer>, code or JSON) and writes the exact result as the next tokens, with a repeat guard and a
   continuous-batching evaluator for all four arms (base/trained x calculator off/on). A Halo LoRA SFT run
   (projects/inline_calc/sft_mimo_9b.yaml, 1,200 procedurally generated problems in seven prompt phrasings,
-  216 steps, about 25 minutes on one RTX PRO 6000, then merged) teaches the model to hand every calculation
+  216 steps, about 15 minutes on one RTX PRO 6000, then merged) teaches the model to hand every calculation
   to the calculator and accept the result. On 60 reworded problems in layouts never used in training, the
   same trained model solves 13 with the calculator off and 51 with it on; the base model solves 38 without
   the calculator and 30 with it. On the 150-problem held-out benchmark (3 seeds per arm) the trained model
-  with the calculator scores 99.3% at 415 tokens per correct answer, against 52.2% at 9,723 for the base
-  model without it. GSM8K (500 test problems) stays level: 86.8% for the trained model with the calculator,
+  with the calculator scores 99.3% at 415 tokens per correct answer, against 49.6% at 14,882 for the base
+  model with the same calculator and 52.2% at 9,723 for the base model without it. Most of that gap is the
+  assembly tier, where 33 of the 50 prompts are near-duplicates of training prompts, so it is mostly
+  template fit (see limitations); on the 100 stack-up and trig problems alone the trained model scores 100.0% against 72.0%
+  and 75.7%. GSM8K (500 test problems) stays level: 86.8% for the trained model with the calculator,
   87.0% for the base model without it. Halo change for an optional RL step: an optional, backward-compatible
   completion_loss_mask for offline GRPO (halo/data/collators/offline_grpo.py,
   halo/trainers/grpo/offline/{group_rows,pipeline_loss,trainer}.py) that keeps calculator-written tokens in
-  context but out of the loss; built and tested, no GRPO round has run yet. The submitted model is SFT only.
+  context but out of the loss. It is implemented; the mask builder is unit-tested; the trainer path has no
+  test yet and no RL round has run. The submitted model is SFT only.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -87,11 +91,11 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "accuracy on 150 held-out engineering-geometry problems (50 stack-up, 50 trig, 50 assembly), mean of 3 seeds; baseline = base model as shipped (calculator off, its better arm), value = trained model with the inline calculator"        # what you measured, for example "tokens per second per GPU" or "task success"
+  metric: "accuracy on 150 held-out engineering-geometry problems (50 stack-up, 50 trig, 50 assembly), mean of 3 seeds; baseline = base model with the inline calculator (the same eval_command), value = trained model with the inline calculator; the base model with the calculator off, its better arm, scores 52.2 (in points)"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "% correct"
-  baseline: 52.2    # headline number WITHOUT your change (base commit, or the base model)
-                    # Base model with the calculator off (eval_command with --calc off). With the calculator
-                    # on, as in eval_command, it scores 49.6; both arms are in points.
+  baseline: 49.6    # headline number WITHOUT your change (base commit, or the base model)
+                    # Base model with the calculator on (eval_command). With the calculator off, its better
+                    # arm, it scores 52.2; both arms are in points.
   value: 99.3       # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
                     # Main benchmark: seeds 0, 1, 2 for every arm. The reworded set and GSM8K: seed 0 only.
@@ -103,8 +107,8 @@ result:
   # and 128k.
   points:
     # Main benchmark: 150 held-out problems, seeds 0 1 2 for every arm; % correct (mean of 3 seeds)
-    - {label: "held-out 150, % correct, calc off (base, as shipped) vs calc on (trained)", baseline: 52.2, value: 99.3}
     - {label: "held-out 150, % correct, calc on (base) vs calc on (trained)", baseline: 49.6, value: 99.3}
+    - {label: "held-out 150, % correct, calc off (base, as shipped) vs calc on (trained)", baseline: 52.2, value: 99.3}
     - {label: "held-out 150, % correct, calc off (base) vs calc off (trained)", baseline: 52.2, value: 55.8}
     - {label: "held-out 150, % correct, trained model only: calc off vs calc on", baseline: 55.8, value: 99.3}
     - {label: "held-out 150, % correct, base model only: calc off vs calc on", baseline: 52.2, value: 49.6}
@@ -117,6 +121,15 @@ result:
     - {label: "held-out 150, tokens per correct answer, calc off (base) vs calc on (trained)", baseline: 9723, value: 415}
     - {label: "held-out 150, tokens per correct answer, calc on (base) vs calc on (trained)", baseline: 14882, value: 415}
     - {label: "held-out 150, tokens per correct answer, calc off (base) vs calc off (trained)", baseline: 9723, value: 739}
+    # Main benchmark by tier (mean of 3 seeds). Stack-up + trig only: the 100 problems with no near-duplicate of a
+    # training prompt (word-trigram Jaccard above 0.8). Assembly only: 33 of its 50 prompts are near-duplicates.
+    - {label: "held-out 150, stack-up + trig only (100 problems), % correct, calc on (base) vs calc on (trained)", baseline: 72.0, value: 100.0}
+    - {label: "held-out 150, stack-up + trig only (100 problems), % correct, calc off (base, as shipped) vs calc on (trained)", baseline: 75.7, value: 100.0}
+    - {label: "held-out 150, stack-up + trig only (100 problems), % correct, calc off (base) vs calc off (trained)", baseline: 75.7, value: 34.7}
+    - {label: "held-out 150, stack-up + trig only (100 problems), tokens per correct answer, calc on (base) vs calc on (trained)", baseline: 10912, value: 170}
+    - {label: "held-out 150, stack-up + trig only (100 problems), tokens per correct answer, calc off (base) vs calc on (trained)", baseline: 6901, value: 170}
+    - {label: "held-out 150, assembly only (50 problems, template near-duplicates), % correct, calc on (base) vs calc on (trained)", baseline: 4.7, value: 98.0}
+    - {label: "held-out 150, assembly only (50 problems, template near-duplicates), % correct, calc off (base) vs calc off (trained)", baseline: 5.3, value: 98.0}
     # Reworded: 60 problems (30 stack-up, 30 trig) in four layouts never used in training; seed 0; correct of 60
     - {label: "reworded 60, correct of 60, calc off (base, as shipped) vs calc on (trained)", baseline: 38, value: 51}
     - {label: "reworded 60, correct of 60, calc on (base) vs calc on (trained)", baseline: 30, value: 51}
@@ -226,18 +239,38 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
   - {name: "Antigravity", model: "Neon"}
 notes: >-
-  projects/inline_calc/results/mimo-9b/ holds one aggregate summary per model, calculator setting, test set and
-  seed (accuracy, per-tier accuracy, token counts, calculator fires and suppressed repeats); per-answer traces are
-  not committed. A copy of the write-up (markdown and PDF) is in projects/inline_calc/writeup/, its figures in
-  projects/inline_calc/figures/. The same calculator is entered with google/gemma-4-E4B-it in ft-gemma and with
-  openai/gpt-oss-20b in ft-gpt-oss, each on its own branch.
+  Three tracks, three different questions on one shared calculator runtime, one branch each. This entry
+  (ft-hf) asks: can SFT make a 9B reasoning model trust results that are injected into its thinking?
+  ft-gemma asks whether self-replay keeps general reasoning while the thinking is compressed
+  (google/gemma-4-E4B-it); ft-gpt-oss asks whether on-policy rejection-sampled SFT helps a model that
+  already uses the calculator (openai/gpt-oss-20b). The model, the training set as trained here (the 1,200
+  generator-written traces alone, Johndo3/inline-calc-sft) and the finding are specific to this branch. It
+  is also the only branch that enters the modal best-use track, and the offline-GRPO loss mask in halo/ was
+  written here. Rerun time on one RTX PRO 6000 (Modal, per seed of 150 problems, container start and model
+  load included): about 1.5 minutes for the trained model with the calculator, about 60 to 70 minutes for
+  the base model with the calculator and about 40 to 50 without it. Training and merge run on the same GPU
+  type. projects/inline_calc/results/mimo-9b/ holds one aggregate summary per model, calculator setting,
+  test set and seed (accuracy, per-tier accuracy, token counts, calculator fires and suppressed repeats);
+  per-answer traces are not committed. A copy of the write-up (markdown and PDF) is in
+  projects/inline_calc/writeup/, its figures in projects/inline_calc/figures/.
 limitations: >-
+  Near-duplicates between the main benchmark and the training prompts. Measured by word-trigram Jaccard
+  similarity on normalised text (NFKC, lower case, non-alphanumerics to spaces; near-duplicate means above
+  0.8), each test prompt against all 1,200 training prompts: 33 of the 50 assembly problems are above 0.8
+  (highest 0.880), no stack-up or trig problem is (highest 0.750 and 0.700), and there is no exact
+  duplicate. The assembly prompts are long specs that share their template text; the closest pair differs
+  only in 7 numeric spans. The numbers and gold answers differ, but the assembly gain (4.7% to 98.0% with
+  the calculator, 5.3% to 98.0% without it) is mostly template fit, and it is most of the headline gap. The
+  low-overlap evidence is the stack-up and trig subset of the benchmark (100 problems, none above 0.8:
+  72.0% for the base model with the calculator, 75.7% without, 100.0% for the trained model with it) and
+  the 60 reworded problems (highest similarity 0.117: 30, 38 and 51 of 60). The evaluator's --split val
+  gives a separate set of 150 problems from the same generator that was never used in training; its
+  assembly tier has the same template overlap (26 of 50 above 0.8), and it was not scored for this model.
   The calculator is code at inference time, not in the weights: running the model as intended needs the
   custom generation loop in projects/inline_calc/ (or a runtime plugin), and with the calculator off the
   trained model solves no trig problem. The main benchmark has three seeds for all four arms; the reworded
-  set and GSM8K have one. The main benchmark shares its generator with the training data, so part of the
-  base-vs-trained gap there is learned format; the 60-problem reworded set is the fairer comparison. The
-  GRPO loss mask is built and tested but no RL round has run; the submitted model is SFT only. The
+  set and GSM8K have one. The GRPO loss mask is implemented and its mask builder is unit-tested, but the
+  trainer path has no test yet and no RL round has run; the submitted model is SFT only. The
   continuous-batching evaluator is verified on transformers 5.24.1 (the Halo image). Scope: one model,
   synthetic engineering geometry; a calculator called as a tool was not measured on this benchmark.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same

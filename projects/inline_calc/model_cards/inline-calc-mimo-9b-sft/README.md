@@ -117,7 +117,16 @@ Against the base model with the same calculator, where only the training differs
 | this model, calculator off | 55.8% | 69% | 0% | 98% | 739 | 450/450 |
 | **this model, calculator on** | **99.3%** | **100%** | **100%** | **98%** | **415** | 450/450 |
 
-These problems share templates with the training data, so part of the gap to the base model is learned task format; the assembly tier, solved at 98% with or without the calculator, shows it most clearly. The reworded set is the fairer test of the gap.
+These problems share templates with the training data, so part of the gap to the base model is learned task format. The assembly tier shows it most clearly: 33 of its 50 test prompts are near-duplicates of a training prompt (word-trigram Jaccard similarity above 0.8 on normalised text, highest 0.880, no exact duplicate), and this model solves it at 98% with or without the calculator. That gain is mostly template fit, and it is most of the gap in this table. No stack-up or trig prompt is above 0.8 (highest 0.750 and 0.700). On those 100 problems alone:
+
+| stack-up and trig only (3 seeds) | correct | tokens per correct answer |
+|---|---|---|
+| base, calculator off | 75.7% | 6,901 |
+| base, calculator on | 72.0% | 10,912 |
+| this model, calculator off | 34.7% | 491 |
+| **this model, calculator on** | **100.0%** | **170** |
+
+The reworded set (highest similarity to a training prompt 0.117) is the fairer test of the gap.
 
 **General maths** (GSM8K, 500 test problems, 1 seed):
 
@@ -132,7 +141,7 @@ This model with the calculator against the base model without it: 42 against 43 
 
 ## Training
 
-* **Method.** LoRA SFT with Halo (`scripts/training/sft.py`, recipe `projects/inline_calc/sft_mimo_9b.yaml`): rank 64, alpha 128, on the attention and MLP projections, three epochs, learning rate 1e-4, seed 42. 216 steps, about 25 minutes on one RTX PRO 6000. The adapter is merged into this full bf16 checkpoint with Halo's `scripts/after_training/merge_peft_adapters.py`.
+* **Method.** LoRA SFT with Halo (`scripts/training/sft.py`, recipe `projects/inline_calc/sft_mimo_9b.yaml`): rank 64, alpha 128, on the attention and MLP projections, three epochs, learning rate 1e-4, seed 42. 216 steps, about 15 minutes on one RTX PRO 6000. The adapter is merged into this full bf16 checkpoint with Halo's `scripts/after_training/merge_peft_adapters.py`.
 * **Data.** [Johndo3/inline-calc-sft](https://huggingface.co/datasets/Johndo3/inline-calc-sft): 1,200 procedurally generated engineering-geometry problems, 400 each of tolerance stack-ups, multi-step trigonometry chains (bolt circles, linkages, rotated parts) and parametric placement of parts in an assembly. Each comes with a short reasoning trace that writes every calculation as `expression =` and accepts the result. The traces are written by the generator code with the same calculator; no language model generated any of the data. Prompts come in seven phrasings, disjoint from the layouts of the reworded test set.
 * **No reinforcement learning.** The code contains a per-token loss mask for offline GRPO (calculator-written tokens out of the loss), but no RL round was trained for this model.
 
@@ -153,7 +162,7 @@ All arms use the same prompts, tokenizer, chat template, sampling, budget and ve
 * **The calculator is code at inference time.** The model depends on it: with it off, trig accuracy is 0%. Other runtimes need a plugin that does what `calc_coprocessor.py` does.
 * **Narrow domain.** Trained and tested on synthetic engineering geometry. GSM8K is level with the base model; other tasks were not measured.
 * **Small out-of-distribution set.** The fairer test, the reworded set, has 60 problems and one seed.
-* **Same-generator benchmark.** The held-out benchmark shares its generator with the training data.
+* **Same-generator benchmark with near-duplicate assembly prompts.** The held-out benchmark shares its generator with the training data, and 33 of its 50 assembly prompts are near-duplicates of training prompts (word-trigram Jaccard above 0.8, no exact duplicate). The assembly gain is mostly template fit and is most of the gap to the base model on that benchmark. The low-overlap evidence is the stack-up and trig tiers (no prompt above 0.8) and the reworded set (highest 0.117). `--split val` scores 150 further problems that were never used in training; its assembly tier has the same template overlap (26 of 50 above 0.8).
 * **SFT only.** No reinforcement learning was run.
 * **Text only.** The base checkpoint includes a vision encoder. Training and evaluation used text prompts only; image input was not tested.
 
