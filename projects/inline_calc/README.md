@@ -1,7 +1,15 @@
 # Inline calc: an exact calculator inside the model's thinking
 
-Goal: fewer thinking tokens per correct answer on engineering arithmetic, at equal or better accuracy, for
-`XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` post-trained with Halo.
+Goal: fewer thinking tokens per correct answer on engineering arithmetic, at equal or better accuracy, for a
+reasoning model post-trained with Halo.
+
+This branch (`ft-gpt-oss`) is the entry for track `ft-gpt-oss`: base model `openai/gpt-oss-20b` (`--model-family
+gpt-oss`), model tag `rft`, published as `Johndo3/inline-calc-gptoss-20b-rft`. Manifest:
+`competition/submission.yaml`; write-up: `writeup/WRITEUP_GPTOSS.md`. The result of this entry is negative: `rft`
+is level with the untrained model, not better. The pipeline was built on `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B`
+(the entry of branch `ft-hf`), which stays the default model family, so the sections up to "Running on Modal" use
+MiMo in their examples; "Other models" and "On-policy rejection-sampled SFT (rft, gpt-oss)" cover this branch's
+model.
 
 ## What the "graft" is
 
@@ -36,10 +44,12 @@ version converted `X°` to radians everywhere, so the base models' angle sums go
 traces, evaluate exactly as before.
 
 The model is then fine-tuned with Halo (LoRA SFT) to write such expressions and to accept the injected results
-instead of re-checking them. The submitted model is this SFT model: model tag `sft`, merged checkpoint
-`inline_calc/checkpoints/sft-merged` on the Modal Volume, published as `Johndo3/inline-calc-mimo-9b-sft`. An
-offline GRPO round (with calculator tokens masked out of the loss) is implemented but has not been run; it is an
-optional next step (steps 5 to 7 below).
+instead of re-checking them. The submitted model of this branch is the gpt-oss-20b on-policy model: model family
+`gpt-oss`, model tag `rft`, merged checkpoint `inline_calc/checkpoints/gptoss-rft-merged` on the Modal Volume,
+published as `Johndo3/inline-calc-gptoss-20b-rft` (see "On-policy rejection-sampled SFT (rft, gpt-oss)"). The MiMo
+model (tag `sft`, `Johndo3/inline-calc-mimo-9b-sft`) is the entry of branch `ft-hf`. An offline GRPO round (with
+calculator tokens masked out of the loss) is implemented for MiMo but has not been run; it is not used in this
+entry.
 
 ## Pipeline
 
@@ -154,7 +164,13 @@ python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo
 python projects/inline_calc/eval_inline_calc.py --model Johndo3/inline-calc-mimo-9b-sft --calc on    # trained, calc on
 ```
 
-On an RTX PRO 6000 add `--batch-size 32` (the evaluator's default is sized for a larger GPU).
+This branch's model takes `--model-family gpt-oss` (the manifest's `eval_command`; batch size 16 is the default
+for the family):
+
+```bash
+python projects/inline_calc/eval_inline_calc.py --model-family gpt-oss --model openai/gpt-oss-20b --calc on --batch-size 16                    # untrained, calc on
+python projects/inline_calc/eval_inline_calc.py --model-family gpt-oss --model Johndo3/inline-calc-gptoss-20b-rft --calc on --batch-size 16    # trained, calc on
+```
 
 - The test split (150 problems, 50 per tier) is generated in-process; no data file is read.
 - Sampling: temperature 0.6, top_p 0.95, top_k 20 (Qwen's thinking settings), seeds 0 1 2 (`--seed N` runs one).
@@ -196,16 +212,20 @@ The predictions JSONL also records the injected strings (`injected_text`) per pr
 GPU: RTX PRO 6000 (96 GB, $3.39/h on Modal; `hardware: RTX 6000 PRO` in `competition/submission.yaml`).
 Continuous batching runs 32 slots on it (table `BATCH_SIZE` in `run_modal.py`, override with `--batch-size`); the
 KV cache costs about 1 GB per sequence at 30k tokens, so batch 32 needs about 50 GB with the weights. The final
-eval (trained model 3 seeds, base model 1 seed, both arms) took about 2 hours; the base model thinks long, the
-trained model in a few hundred tokens. Smoke results and markers carry the GPU type in their names
+eval of MiMo ran three seeds for all four arms: about 1.5 minutes per seed for the trained model, and for the
+base model about 60 to 70 minutes per seed with the calculator and about 40 to 50 without it; the base model
+thinks long, the trained model in a few hundred tokens. Smoke results and markers carry the GPU type in their names
 (`smoke_n2_rtxpro6000_base_on`).
 
 ### Reported numbers: exact commands
 
 ```bash
-python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1   # main benchmark, 4 arms
-python projects/inline_calc/run_modal.py launch --stage ood --model-tag sft --ood-base --ood-per-tier 30   # rephrased 60, GSM8K 100
+F=gpt-oss   # this branch's model; main benchmark, 4 arms, 3 seeds each, then rephrased 60 and GSM8K 500
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag rft --eval-base-seeds 3
+python projects/inline_calc/run_modal.py launch --model-family $F --stage ood --model-tag rft --ood-base --ood-per-tier 30 --ood-gsm8k-n 500
 ```
+
+For MiMo (branch `ft-hf`) the same two commands run without `--model-family` and with `--model-tag sft`.
 
 `--stage eval` runs one step per (model, seed), both calculator arms: the trained model over seeds 0, 1, 2 and
 the base model over `--eval-base-seeds` seeds (1 to 3, default 3), into `evals/final_s<seed>_<tag>_<calc>.json`.
@@ -266,7 +286,7 @@ python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3  
 python projects/inline_calc/run_modal.py launch --stage sft-trial               # after data: 50 SFT steps + mini eval
 python projects/inline_calc/run_modal.py launch --stage sft                     # 216 steps (~25 min), then merge
 python projects/inline_calc/run_modal.py launch --stage quickeval --model-tag sft --quick-per-tier 15
-python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 1
+python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 3
 python projects/inline_calc/run_modal.py launch --stage publish --model-tag sft --hf-user Johndo3
 ```
 
@@ -329,7 +349,7 @@ list` no running GPU task, and the hold file should stop at a beat before `plann
 the hold file's beats continued through the sleep and ended with `completed: true`.
 
 **GPU type.** A deploy bakes `INLINE_CALC_GPU` into the functions, so each GPU type is its own app,
-`halo-inline-calc-op-<gpu>` on this branch (default `halo-inline-calc-op-rtxpro6000`; temporary, see "On-policy rejection-sampled SFT"; the multi-model branch deploys `halo-inline-calc-mm-<gpu>`, the submitted MiMo pipeline on `work` `halo-inline-calc-<gpu>`). To use another GPU, deploy and launch with the
+`halo-inline-calc-op-<gpu>` on this branch (default `halo-inline-calc-op-rtxpro6000`; temporary, see "On-policy rejection-sampled SFT"; the multi-model branch deploys `halo-inline-calc-mm-<gpu>`, the submitted MiMo pipeline on `ft-hf` `halo-inline-calc-<gpu>`). To use another GPU, deploy and launch with the
 same variable: `INLINE_CALC_GPU=H100 modal deploy ...`, then `INLINE_CALC_GPU=H100 python ... launch ...`.
 Launching a GPU type that is not deployed fails with a hint.
 
@@ -431,7 +451,7 @@ python projects/inline_calc/run_modal.py launch --model-family $F --stage data -
 python projects/inline_calc/run_modal.py launch --model-family $F --stage sft-trial
 python projects/inline_calc/run_modal.py launch --model-family $F --stage sft
 python projects/inline_calc/run_modal.py launch --model-family $F --stage quickeval --model-tag sft --quick-per-tier 15
-python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sft --eval-base-seeds 1
+python projects/inline_calc/run_modal.py launch --model-family $F --stage eval --model-tag sft --eval-base-seeds 3
 python projects/inline_calc/run_modal.py launch --model-family $F --stage publish --model-tag sft --hf-user Johndo3
 # locally, any family:
 python projects/inline_calc/eval_inline_calc.py --model-family gemma --model google/gemma-4-26B-A4B-it --calc on
@@ -495,8 +515,8 @@ LoRA r64, the same steps and learning rate as MiMo, and 4k rows.
 - **Gemma E4B.** Dense, plain single-GPU training. LoRA on the text tower's attention and MLP (a module regex);
   the vision and audio towers stay frozen.
 
-**Cost (estimates, not measured).** Each covers smoke, calib, data, sft-trial, sft, quickeval and eval with one
-base seed, at Modal list prices:
+**Cost (estimates made before the runs).** Each covers smoke, calib, data, sft-trial, sft, quickeval and eval with
+one base seed, at Modal list prices; the write-up's "Platforms used" section gives the measured spend of this entry:
 
 | model | estimate | note |
 | --- | --- | --- |
@@ -504,15 +524,10 @@ base seed, at Modal list prices:
 | Gemma 4 26B-A4B | ~$50-80 | at the 8k budget |
 | Gemma 4 E4B | ~$30-50 | |
 
-Run `smoke` and `calib` first: decode speed of these models on the RTX PRO 6000 has not been measured.
-
-**Not yet verified on a GPU:**
-
-- real-weight loading (gpt-oss MXFP4 dequantisation, the Gemma 4 vision/audio towers);
-- the B200 training path;
-- the batch sizes above.
-
-On the first load of a model, read rank 0's `LOAD REPORT` (agent-docs/models/adding-a-model.md).
+**Verified on a GPU since.** gpt-oss-20b and Gemma 4 E4B have run this pipeline end to end on Modal: real-weight
+loading (gpt-oss MXFP4 dequantisation, the Gemma 4 E4B towers), the B200 training path for gpt-oss and the batch
+sizes 16 and 24. Gemma 4 26B-A4B is not part of any submission. On the first load of a model, read rank 0's
+`LOAD REPORT` (agent-docs/models/adding-a-model.md).
 
 What the CPU tests do cover:
 
@@ -544,7 +559,8 @@ stages and tags are refused for it.
    own render are dropped, since Halo would drop them too. The first 600 kept rows in prompt order are used. If fewer
    are kept, all are used, and the manifest says how many. All 1,200 geometry rows plus these are shuffled with a
    fixed seed into `sft_train_replay.<prefix>.jsonl`.
-4. With `--hf-user`: the mixed rows go up as the private dataset `<hf-user>/inline-calc-sft-<prefix>-replay`
+4. With `--hf-user`: the mixed rows go up as the dataset `<hf-user>/inline-calc-sft-<prefix>-replay`, private
+   unless `--public` is passed
    (`inline-calc-sft-gemma4e4b-replay`, `inline-calc-sft-gptoss-replay`).
 
 Files are in `inline_calc/data-<prefix>-replay/` (`data-gemma4e4b-replay`, `data-gptoss-replay`): the prompts, the
@@ -619,8 +635,8 @@ python3 projects/inline_calc/select_variant.py --results-dir runs_modal/evals --
 
 ## On-policy rejection-sampled SFT (rft, gpt-oss)
 
-Template SFT hurt gpt-oss-20b. Untrained, with the calculator on, it already scores 72.7% on the main set and 85% on
-the reworded geometry set. After template SFT it scores 57% on the reworded set, and GSM8K falls from 94-95% to
+Template SFT hurt gpt-oss-20b. Untrained, with the calculator on, it already scores 69.6% on the main set (three
+seeds; 72.7% on seed 0) and 85% on the reworded geometry set. After template SFT it scores 57% on the reworded set, and GSM8K falls from 94-95% to
 81-85%: the short templated traces overwrote its native Harmony reasoning. `rft` (rejection-sampled fine-tuning)
 trains on the model's own correct calculator-on traces instead, the shortest clean one per problem. It is neither
 template SFT nor replay: no template rows, no GSM8K rows (unless `rftr`), and the traces are geometry traces the
@@ -648,7 +664,8 @@ render check in `round_trip_canonical`).
    sampling and expected step count.
 4. With `--onpolicy-with-replay`: `gptoss-rftr-build` (CPU) mixes the rft rows with the gpt-oss replay rows
    (`replay_train.gptoss.jsonl` of `--stage replay`, which must be done) into `sft_train_rftr.gptoss.jsonl`.
-5. With `--hf-user`: the rft rows go up as the private dataset `<hf-user>/inline-calc-sft-gptoss-onpolicy`
+5. With `--hf-user`: the rft rows go up as the dataset `<hf-user>/inline-calc-sft-gptoss-onpolicy`, private unless
+   `--public` is passed
    (rftr: `<hf-user>/inline-calc-sft-gptoss-onpolicy-replay`).
 
 Files are in `inline_calc/data-gptoss-onpolicy/`. `--onpolicy-k 2 --onpolicy-n 500` is the cheaper option (other
@@ -701,7 +718,7 @@ calculator mask; only offline GRPO rows have a `completion_loss_mask` (see Known
 | `rft` | rft rows only (at most 600) | 3 x ceil(0.95 x rows / 16): 400 rows 72, 510 rows 93, 600 rows 108 | `checkpoints/gptoss-rft-merged` |
 | `rftr` | rft rows + 600 replay rows | about 198 at 510 + 600 rows | `checkpoints/gptoss-rftr-merged` |
 
-That is fewer optimizer steps than `sft` (216), but each step carries far more tokens (~16 x 3.5k against
+The submitted run kept 388 rows and trained 69 steps. That is fewer optimizer steps than `sft` (216), but each step carries far more tokens (~16 x 3.5k against
 ~16 x 0.6k). The build manifest records the expected steps, the DONE marker the steps reached. Step keys are
 `gptoss-rft` and `gptoss-rftr`. Result files are `gptoss_final_s0_rft_on.json`, `gptoss_val_geo_n150_rft_on.json`,
 `gptoss_ood_gsm8k_n500_rft_on.json` and so on. The model publishes as `inline-calc-gptoss-20b-rft`. The base eval and
@@ -751,6 +768,10 @@ modal deploy projects/inline_calc/run_modal.py   # deploys halo-inline-calc-op-r
   including load and merge, about $4-6. `rftr` (plus 600 replay rows): roughly 45-60 min, about $6-8.
 - Evaluation of the trained model (val, ood, eval) costs as for `sftr`.
 
+Measured for the submitted run: the three rollout containers took 2.3 to 3 hours each; the `rft` SFT took about
+5 minutes on the B200 (about 11 with the merge); one seed of the main benchmark takes about 45 to 52 minutes for
+`rft` with the calculator on one RTX PRO 6000.
+
 ## Tests (CPU, no GPU, no model download except the chat template)
 
 ```bash
@@ -792,8 +813,17 @@ python3 test_onpolicy_plan.py     # with `modal`: onpolicy / rft / rftr plans, r
   procedurally generated positives (benchmark thinking lines) and negatives (code with `=`, assignments, prose),
   held out by problem, and reports held-out accuracy and false-positive rate. It has not been validated on a
   GPU; the default trigger (`--calc on`) is deterministic.
-- **Seeds.** The base model on the main benchmark and both OOD sets ran with one seed; the trained model on the
-  main benchmark with three.
+- **Seeds.** The main benchmark ran with three seeds for all four arms (base and trained model, calculator off and
+  on); the OOD sets and the validation sets with one.
+- **Near-duplicate assembly prompts.** By word-trigram Jaccard similarity on normalised text (the measure of
+  `replay_data.py`, near-duplicate above 0.8), 11 of the 50 assembly problems of the test split are near-duplicates
+  of one of the 388 `rft` training prompts (highest 0.841), and 33 of 50 of one of the 1,200 template `sft` prompts
+  (highest 0.880; the closest pair differs only in 7 numeric spans). No stack-up or trig problem is, against
+  either set (highest 0.750), there is no exact duplicate, and the reworded set is far from every training prompt (highest 0.117).
+  A gain on the assembly tier is therefore mostly template fit. On the 100 stack-up and trig problems alone `rft`
+  scores 87.0% against 91.3% for the untrained model, both with the calculator (71.8% against 69.6% on all 150).
+  `--split val` gives a separate set of 150 problems that was never used in training; its assembly tier has the
+  same template overlap (12 of 50 above 0.8 against the `rft` prompts, 26 of 50 against the `sft` prompts).
 - The benchmark is synthetic and narrow (AABB geometry, closed-form arithmetic); gains here say nothing about
   general reasoning.
 - **Batched generation is tied to the transformers version.** The continuous-batching backend (merging and

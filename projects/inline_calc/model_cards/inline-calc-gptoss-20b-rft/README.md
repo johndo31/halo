@@ -65,7 +65,7 @@ No difference in the totals is significant:
 * **GSM8K:** 9 against 14 (p = 0.40). Against the untrained model as shipped, without the calculator: 10 against 13 (p = 0.68).
 * **Geometry benchmark** (held-out problems from the training generator): per seed 10 against 15 (p = 0.42), 18 against 10 (p = 0.18), 22 against 15 (p = 0.32); pooled over seeds, 33 problems solved more often by this model and 25 less often (p = 0.36).
 
-By tier on the benchmark, two shifts cancel (found after the fact, so an observation, not a tested prediction). With the calculator, assembly rose from 39 to 62 of 150 answers, which is answer format: the verifier could not parse 27 of the untrained model's 150 assembly answers and 8 of this model's. Trig fell from 131 to 119 of 150 (p = 0.05), and validation agrees (34 against 45 of 50 trig problems, p = 0.003). On the reworded set, trig is 18 against 22 of 30 (p = 0.34).
+By tier on the benchmark, two shifts cancel (found after the fact, so an observation, not a tested prediction). With the calculator, assembly rose from 39 to 62 of 150 answers, which is answer format: the verifier could not parse 27 of the untrained model's 150 assembly answers and 8 of this model's. The assembly tier is also where test prompts are close to training prompts: 11 of its 50 are near-duplicates of a training prompt (word-trigram Jaccard similarity above 0.8 on normalised text, highest 0.841, no exact duplicate), and no stack-up or trig prompt is (highest 0.738 and 0.639). On those 100 stack-up and trig problems alone this model scores 87.0% against 91.3% for the untrained model, both with the calculator. Trig fell from 131 to 119 of 150 (p = 0.05), and validation agrees (34 against 45 of 50 trig problems, p = 0.003). On the reworded set, trig is 18 against 22 of 30 (p = 0.34).
 
 ### 2. Same weights, calculator off against on
 
@@ -113,7 +113,7 @@ python projects/inline_calc/eval_inline_calc.py --model-family gpt-oss --model J
 
 ## Training
 
-Rejection-sampled fine-tuning (Yuan et al., 2023, arXiv:2308.01825) with the inline calculator in the loop:
+Rejection-sampled fine-tuning (Yuan et al., 2023, [arXiv:2308.01825](https://arxiv.org/abs/2308.01825)) with the inline calculator in the loop:
 
 1. **Sample.** The untrained gpt-oss-20b answered 600 of 1,200 procedurally generated engineering-geometry training problems (200 per tier: tolerance stack-ups, trigonometry chains, assembly placement), three times each, with the calculator on: 1,800 attempts.
 2. **Reject.** The verifier graded every attempt: 1,283 correct, 517 wrong. Of the correct ones, 468 were dropped for sending more than three repeated expressions to the calculator and 87 because the trace did not render back to exactly the generated text.
@@ -141,7 +141,7 @@ Test sets: the geometry benchmark (150 held-out problems from the generator, 50 
 * **Not an improvement.** Level with the untrained model on every test; a format gain on templated assembly problems offsets a trig loss on the benchmark.
 * **A negative result for one recipe.** One round, three attempts per problem, 600 of 1,200 training problems, one selection rule, one adapter size. It does not show that training on a model's own traces cannot work.
 * **Sample sizes.** The reworded set has 60 problems and one seed; GSM8K and validation have one seed.
-* **Same-generator benchmark.** The geometry benchmark shares its generator with the training problems.
+* **Same-generator benchmark with near-duplicate assembly prompts.** The geometry benchmark shares its generator with the training problems, and 11 of its 50 assembly prompts are near-duplicates of training prompts (word-trigram Jaccard above 0.8, no exact duplicate). The assembly gain is template and answer-format fit; without assembly this model is below the untrained model (87.0% against 91.3%, both with the calculator). The low-overlap evidence is the stack-up and trig tiers (no prompt above 0.8) and the reworded set (highest 0.105). The validation split is 150 further problems that were never used in training; its assembly tier has the same template overlap (12 of 50 above 0.8).
 * **The calculator is code at inference time.** Other runtimes need a plugin that does what `calc_coprocessor.py` does.
 
 ## License and attribution

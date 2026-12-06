@@ -4,13 +4,13 @@ _An exact calculator fires inside the reasoning of gpt-oss-20b each time the mod
 
 _`openai/gpt-oss-20b`, Halo LoRA SFT on 388 of the model's own traces, 69 steps, about 5 minutes on one Modal B200. Sampled decoding, up to 30,000 new tokens per problem._
 
-**Team lead: Niklas (@johndo31)** · Track `ft-gpt-oss`
+**Team lead: @johndo31** (Niklas) · Track `ft-gpt-oss`
 
 Model: [Johndo3/inline-calc-gptoss-20b-rft](https://huggingface.co/Johndo3/inline-calc-gptoss-20b-rft) · Training data: [Johndo3/inline-calc-sft-gptoss-onpolicy](https://huggingface.co/datasets/Johndo3/inline-calc-sft-gptoss-onpolicy) · Code: [github.com/johndo31/halo, branch ft-gpt-oss](https://github.com/johndo31/halo/tree/ft-gpt-oss)
 
 ## The short answer
 
-gpt-oss-20b gains from an inline calculator as released, and neither of two fine-tunes made it better: templates damaged it, and its own best attempts left its totals unchanged. The calculator is ordinary Python code that runs during generation. Each time the model writes `expression =` in its reasoning, the code writes the exact result as the next tokens.
+The question of this entry: can fine-tuning improve a model that already uses an inline calculator, in particular on-policy fine-tuning on its own best attempts? With the two methods I tried, it did not. gpt-oss-20b gains from an inline calculator as released, and neither of two fine-tunes made it better: templates damaged it, and its own best attempts left its totals unchanged. The calculator is ordinary Python code that runs during generation. Each time the model writes `expression =` in its reasoning, the code writes the exact result as the next tokens.
 
 Three results support the claim:
 
@@ -78,6 +78,19 @@ The three tiers are tolerance stack-ups, multi-step trigonometry chains and the 
 
 The main benchmark is fair for comparing one model with the calculator off and on. It is not a fair test of what training did, because its problems follow the templates of the training problems. The reworded set and GSM8K are the fair tests of training. In the reworded set only the layout is new; the numbers and the verifier are unchanged.
 
+**How close the test prompts are to the training prompts.** I compared every test prompt with all training prompts of each fine-tune by word-trigram Jaccard similarity on normalised text (NFKC, lower case, every run of non-alphanumeric characters to one space). A pair above 0.8 counts as a near-duplicate. No test prompt is an exact duplicate of a training prompt.
+
+| test set | problems | above 0.8, against the 388 `rft` prompts (highest) | above 0.8, against the 1,200 `sft` prompts (highest) |
+|---|---|---|---|
+| main benchmark, stack-up | 50 | 0 (0.738) | 0 (0.750) |
+| main benchmark, trig | 50 | 0 (0.639) | 0 (0.700) |
+| main benchmark, assembly | 50 | 11 (0.841) | 33 (0.880) |
+| reworded | 60 | 0 (0.105) | 0 (0.117) |
+
+The assembly prompts are long specs from three generator templates, and their shared text dominates the measure: the closest pair, at 0.880, differs in only 7 spans, all of them numbers. The numbers differ and no gold answer appears in two splits, but a model that has learned the template has learned most of an assembly prompt. So a gain on the assembly tier is mostly template fit, and the low-overlap evidence is the reworded set and the stack-up and trig tiers of the main benchmark. Sections 2 and 3 give those two tiers on their own.
+
+The validation split is a separate set of 150 problems that was never used in training. It comes from the same generator, and its assembly tier has the same template overlap (12 of 50 above 0.8 against the `rft` prompts, 26 of 50 against the `sft` prompts).
+
 | condition | value |
 |---|---|
 | GPU | one Modal RTX PRO 6000 per run |
@@ -98,7 +111,7 @@ This is the recipe of my MiMo entry. The generator code writes a short reasoning
 
 ### Second fine-tune: the model's own best attempts (`rft`)
 
-This is rejection-sampled fine-tuning (Yuan et al., 2023, "Scaling Relationship on Learning Mathematical Reasoning with Large Language Models", arXiv:2308.01825) with an inline calculator in the loop.
+This is rejection-sampled fine-tuning (Yuan et al., 2023, "Scaling Relationship on Learning Mathematical Reasoning with Large Language Models", [arXiv:2308.01825](https://arxiv.org/abs/2308.01825)) with an inline calculator in the loop.
 
 1. **Sample.** The untrained gpt-oss-20b answers 600 of the 1,200 training problems, 200 per tier, three times each: 1,800 attempts with the calculator on, under the evaluation settings.
 2. **Reject.** The verifier grades every attempt. 1,283 are correct and 517 are wrong. Of the correct ones, 468 are dropped because they send more than three repeated expressions to the calculator, and 87 because the trace does not render back to exactly the generated text.
@@ -193,7 +206,7 @@ Judged on the main benchmark alone, template SFT is a clear success. With the ca
 * **GSM8K.** 85 of 100 against 95 with the calculator: 11 problems solved only by the untrained model, 1 only by the trained one (p = 0.006). Training on geometry cost ten points on general maths.
 * **Without the calculator.** The trained model solves 9 of 60 reworded problems and no trig problem on either geometry set.
 
-The 97.6% was misleading because the test problems share their templates with the training data, and the model learned the templates. Assembly shows it: the trained model solves every assembly problem with the calculator off, so training alone solves that tier. Away from the templates the model thinks briefly on everything: about 150 thinking tokens on geometry and about 50 on GSM8K, where the untrained model thinks for about 250. It writes no re-check phrase at all. The templates replaced the model's own reasoning with a script that fits only the problems it was written for.
+The 97.6% was misleading because the test problems share their templates with the training data, and the model learned the templates. Assembly shows it: 33 of the 50 assembly test prompts are near-duplicates of a training prompt, and the trained model solves every assembly problem with the calculator off, so training alone solves that tier. With the calculator, assembly rises from 26.0% to 99.3%. On the 100 stack-up and trig problems alone, the gain over the untrained model shrinks to 96.7% against 91.3%. Away from the templates the model thinks briefly on everything: about 150 thinking tokens on geometry and about 50 on GSM8K, where the untrained model thinks for about 250. It writes no re-check phrase at all. The templates replaced the model's own reasoning with a script that fits only the problems it was written for.
 
 ### 3. Fine-tuning on the model's own best attempts changed no total
 
@@ -251,7 +264,16 @@ The trained model gains from the calculator as the untrained model does. Without
 * **Assembly rose.** With the calculator, 24 assembly problems are solved more often by the trained model and 6 less often (p = 0.001); without it, 18 against 4 (p = 0.004). The gain is answer format. The verifier could not parse 27 of the untrained model's 150 assembly answers and 8 of the trained model's. The training problems come from the same generator as this benchmark, so I read this as the template effect of section 2 on a small scale. The reworded set has no assembly tier to check it on.
 * **Trig fell.** With the calculator, 6 trig problems are solved more often by the trained model and 16 less often (p = 0.05); without it, 8 against 27 (p = 0.002). Validation agrees: 34 against 45 of 50 trig problems with the calculator (p = 0.003). On the reworded set trig is 18 against 22 of 30, which is not significant (p = 0.34). Without the calculator the trained model also re-checks more than the untrained one on the main benchmark, 9.2 phrases per answer against 6.4.
 
-So the level total on the main benchmark is a format gain on templated assembly problems set against a loss on trig. On the two fair tests, where the format gain cannot help, the trained model is level at best.
+So the level total on the main benchmark is a format gain on templated assembly problems set against a loss on trig. The assembly tier is also where test prompts are near-duplicates of training prompts (11 of 50 against the `rft` prompts), so I count its gain as template and answer-format fit. Without it, on the 100 stack-up and trig problems, the trained model is behind:
+
+| stack-up and trig only (3 seeds) | correct | tokens per correct answer |
+|---|---|---|
+| untrained, calculator off | 79.7% | 3,137 |
+| untrained, calculator on | 91.3% | 2,512 |
+| `rft`, calculator off | 71.0% | 4,089 |
+| `rft`, calculator on | 87.0% | 2,393 |
+
+On the two fair tests, where the format gain cannot help, the trained model is level at best.
 
 ![Main benchmark by tier with the calculator: assembly rises from 39 to 62 of 150, trig falls from 131 to 119, and the total stays level at 313 against 323 of 450](../figures/fig_gptoss_tiers.png)
 
@@ -318,20 +340,29 @@ python scripts/training/sft.py projects/inline_calc/sft_gptoss_20b_onpolicy.yaml
 python scripts/after_training/merge_peft_adapters.py --adapter_dir <lora>/checkpoint-<step> --output_dir <merged>
 ```
 
+**The training data of the template fine-tune.** `sft` is an ablation and is not submitted. Its dataset, `Johndo3/inline-calc-sft-gptoss`, stays private, and these commands regenerate it byte for byte (the `data` stage of the Modal pipeline above runs the same two scripts):
+
+```bash
+python projects/inline_calc/generate_dataset.py --out data/inline_calc_gptoss --n-train 1200 --n-val 150 --n-test 150
+python projects/inline_calc/render_sft_data.py --model-family gpt-oss --data-dir data/inline_calc_gptoss
+```
+
 CPU tests in the same folder cover the selection rule and the re-check count (`test_onpolicy_data.py`), the Modal plan for the new stage (`test_onpolicy_plan.py`), the Harmony format (`test_model_formats.py`) and the loss mask of the analysis turn (`test_sft_native_torch.py`).
 
 ## Third-party materials
 
-| material | use | licence |
-|---|---|---|
-| [Halo](https://github.com/whitecircle/halo) by White Circle, `competition` branch | SFT, LoRA merge, Harmony template | Halo License |
-| `openai/gpt-oss-20b` | base model; it also wrote the `rft` training traces | Apache-2.0 |
-| GSM8K (`openai/gsm8k`), test split | evaluation only, 100 and 500 problems | MIT |
-| GSM8K (`openai/gsm8k`), training split | 200 problems for validation | MIT |
+| material | version | use | licence |
+|---|---|---|---|
+| [Halo](https://github.com/whitecircle/halo) by White Circle, `competition` branch | commit `2ffbfc15`; image `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` (transformers 5.24.1) | SFT, LoRA merge, Harmony template | Halo License |
+| `openai/gpt-oss-20b` | snapshot `6cee5e81ee83917806bbde320786a8fb61efebee` | base model; it also wrote the `rft` training traces | Apache-2.0 |
+| GSM8K (`openai/gsm8k`), test split | config `main`, snapshot `740312add88f781978c0658806c59bc2815b9866` | evaluation only, 100 and 500 problems | MIT |
+| GSM8K (`openai/gsm8k`), training split | the same config and snapshot | 200 problems for validation | MIT |
+
+The code does not pin a revision of the base model or of GSM8K. The hashes are the snapshots used (Hugging Face cache of the runs).
 
 There is no third-party training data. The training problems are generated by the code in `projects/inline_calc/`. The `sft` traces are written by the generator code, the `rft` traces by the untrained gpt-oss-20b and the calculator. The trained model is released under Apache-2.0, the licence of its base model.
 
-Own earlier work this builds on: experiments 04, 07 and 09 in [github.com/johndo31/model-surgery](https://github.com/johndo31/model-surgery), which grafted exact arithmetic into the thinking of frozen models. Related work cited above, not reused: Yuan et al., 2023 (arXiv:2308.01825).
+Own earlier work this builds on: experiments 04, 07 and 09 in [github.com/johndo31/model-surgery](https://github.com/johndo31/model-surgery), which grafted exact arithmetic into the thinking of frozen models. Related work cited above, not reused: Yuan et al., 2023 ([arXiv:2308.01825](https://arxiv.org/abs/2308.01825)).
 
 ## Platforms used
 
@@ -344,7 +375,7 @@ How Modal was used:
 * **Its own app.** The sampling and `rft` work is deployed as a separate app, so it could start while other models' runs were live on another app. At one point 7 GPU containers and 5 orchestrators ran at once across the two apps, among them the three sampling workers of this track.
 * **Safe reruns.** Results and DONE markers sit on a Modal Volume with a config fingerprint: a relaunch skips finished work and refuses a changed config. Each step has a lock, a watchdog stops stalled steps, and outdated results are archived, not deleted.
 
-A short video shows the pipeline running three models at once: https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4.
+A short video shows the pipeline running three models at once: [modal-halo-video.mp4](https://huggingface.co/spaces/Johndo3/inline-calc-mimo-writeup/resolve/main/modal-halo-video.mp4).
 
 ## Limits
 
@@ -353,7 +384,7 @@ A short video shows the pipeline running three models at once: https://huggingfa
 * **Sample sizes.** The reworded set has 60 problems and one seed. A difference of a few problems is noise there, so the test can miss a small gain or loss. The 17-problem gap between the untrained model and `sft` is not noise. GSM8K and the validation runs also have one seed.
 * **The untrained model's gain on the main benchmark.** It is significant on one of three seeds and in the pooled test. The reworded set is the stronger evidence for it.
 * **By-tier findings are post hoc.** The assembly gain and the trig loss of `rft` come from splitting the totals after seeing them, across six tier-by-calculator comparisons.
-* **Same-generator benchmark.** The main benchmark shares its generator with the training problems of both fine-tunes. Any comparison of a trained with an untrained model on it includes learned task format.
+* **Same-generator benchmark with near-duplicate assembly prompts.** The main benchmark shares its generator with the training problems of both fine-tunes, and its assembly prompts overlap with them: 11 of 50 are near-duplicates of an `rft` training prompt and 33 of 50 of an `sft` training prompt (word-trigram Jaccard above 0.8, no exact duplicate; see the method section). Any comparison of a trained with an untrained model on it includes learned task format, and the assembly gains are mostly template fit. The low-overlap evidence is the stack-up and trig tiers (no prompt above 0.8) and the reworded set.
 * **GSM8K sizes differ.** `sft` was measured on 100 problems, `rft` on 500 and the untrained model on both.
 * **Two re-check counts.** The result tables count re-check phrases. The selection rule used its own count of repeated calculator expressions plus doubt words. The two are not interchangeable, and I name the count wherever I give a number.
 * **The calculator is code at inference time.** It is not in the weights. Running the model as intended needs the generation loop in this repository, or a plugin in other runtimes.
