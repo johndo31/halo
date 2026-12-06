@@ -264,8 +264,8 @@ notes: >-
   live, which needs FA4, and FA4 does not run on the RTX PRO 6000.
   projects/inline_calc/results/gpt-oss-20b/ holds one aggregate summary per model, calculator setting, test
   set and seed (base, the template sft, rft), and the on-policy manifest with the attempt, drop and
-  coverage counts; per-answer traces are not committed. A copy of the write-up is in
-  projects/inline_calc/writeup/WRITEUP_GPTOSS.md.
+  coverage counts; per-answer traces are not committed. A copy of the write-up (markdown and PDF) is in
+  projects/inline_calc/writeup/, its figures in projects/inline_calc/figures/.
 limitations: >-
   A negative result for one recipe: one round, three attempts per problem, 600 of the 1,200 training
   problems, one selection rule, one adapter size; it does not show that training on a model's own traces

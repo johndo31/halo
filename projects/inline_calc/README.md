@@ -66,7 +66,7 @@ entry.
 
 `run_modal.py` runs all of this on one Modal RTX PRO 6000 (stages below; `INLINE_CALC_GPU=<type>` picks another
 GPU type and adds a GPU tag to the smoke file names); see [Running on Modal](#running-on-modal) for resuming and
-monitoring. The SFT run takes 216 optimizer steps, about 25 minutes. Optional RL: round N > 1 of GRPO starts from
+monitoring. The SFT run takes 216 optimizer steps, about 15 minutes. Optional RL: round N > 1 of GRPO starts from
 round N-1's merged model and trains on its own `offline_grpo_r<N>.jsonl` (the launcher writes a per-round copy of
 the config, because Halo does not take `dataset` on the command line).
 
@@ -284,7 +284,7 @@ python projects/inline_calc/run_modal.py launch --stage smoke                   
 python projects/inline_calc/run_modal.py launch --stage calib --calib-per-tier 10
 python projects/inline_calc/run_modal.py launch --stage data --hf-user Johndo3  # generate, publish the SFT rows
 python projects/inline_calc/run_modal.py launch --stage sft-trial               # after data: 50 SFT steps + mini eval
-python projects/inline_calc/run_modal.py launch --stage sft                     # 216 steps (~25 min), then merge
+python projects/inline_calc/run_modal.py launch --stage sft                     # 216 steps (~15 min), then merge
 python projects/inline_calc/run_modal.py launch --stage quickeval --model-tag sft --quick-per-tier 15
 python projects/inline_calc/run_modal.py launch --stage eval --model-tag sft --eval-base-seeds 3
 python projects/inline_calc/run_modal.py launch --stage publish --model-tag sft --hf-user Johndo3
@@ -394,14 +394,14 @@ Usage and limits) is the final backstop: set it before a long run.
 
 ```bash
 python projects/inline_calc/run_modal.py status fc-XXXX   # running / finished / failed, plus held step locks
-modal app list                                        # deployed halo-inline-calc-<gpu> and its running tasks
-modal app logs halo-inline-calc-rtxpro6000 -f         # live log of all calls: [run]/[skip]/[done], progress, heartbeats
-modal app logs halo-inline-calc-rtxpro6000 --function-call fc-XXXX   # the orchestrator's own log only
+modal app list                                        # deployed halo-inline-calc-op-<gpu> and its running tasks
+modal app logs halo-inline-calc-op-rtxpro6000 -f         # live log of all calls: [run]/[skip]/[done], progress, heartbeats
+modal app logs halo-inline-calc-op-rtxpro6000 --function-call fc-XXXX   # the orchestrator's own log only
 modal volume ls halo-runs inline_calc/markers         # finished (*.done.json) and started steps
 modal volume ls halo-runs inline_calc/evals
 modal volume get halo-runs inline_calc/evals/base_on.json -   # summary so far ("complete": false while running)
 python projects/inline_calc/run_modal.py cancel fc-XXXX   # stop its GPU step call, then the chain, then free its locks; a rerun resumes
-modal app stop halo-inline-calc-rtxpro6000            # stop everything in that app; undeploys it (deploy again to launch)
+modal app stop halo-inline-calc-op-rtxpro6000            # stop everything in that app; undeploys it (deploy again to launch)
 ```
 
 For a `modal run` session, use its `ap-...` ID from `modal app list` with `modal app logs` / `modal app stop`.
