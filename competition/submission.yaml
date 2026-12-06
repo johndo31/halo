@@ -243,7 +243,7 @@ artifacts:          # paths with logs, traces or profiles
   - "projects/inline_calc/writeup/WRITEUP_GPTOSS.pdf"
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5, claude-fable-5-2"}
-  - {name: "Antigravity", model: "Neon"}
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
 notes: >-
   Three tracks, three different questions on one shared calculator runtime, one branch each. This entry
   (ft-gpt-oss) asks: does on-policy rejection-sampled SFT help a model that already uses the calculator?
