@@ -43,7 +43,8 @@ description: >-
   inside <answer>, code or JSON) and writes the exact result as the next tokens, with a repeat guard and a
   continuous-batching evaluator for all four arms (base/trained x calculator off/on). A Halo LoRA SFT run
   (projects/inline_calc/sft_mimo_9b.yaml, 1,200 procedurally generated problems in seven prompt phrasings,
-  216 steps, about 15 minutes on one RTX PRO 6000, then merged) teaches the model to hand every calculation
+  216 steps, about 15 minutes on one Modal RTX PRO 6000, then merged; about $45 of GPU time for the whole
+  track, evaluations included) teaches the model to hand every calculation
   to the calculator and accept the result. On 60 reworded problems in layouts never used in training, the
   same trained model solves 13 with the calculator off and 51 with it on; the base model solves 38 without
   the calculator and 30 with it. On the 150-problem held-out benchmark (3 seeds per arm) the trained model
